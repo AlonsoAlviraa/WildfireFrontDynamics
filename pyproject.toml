@@ -63,6 +63,7 @@ pythonpath = ["."]
 addopts = "-q"
 markers = [
     "requires_weights: needs local .pt checkpoints under models/ (gitignored; see CONTRIBUTING)",
+    "requires_kaggle_stage: needs offloaded kaggle_job/_push_* or data/external bulk payloads (see BULK_OFFLOAD_INVENTORY.json)",
     "slow: high-volume property / Monte Carlo grids (nightly; excluded from default CI with -m 'not slow')",
 ]
 
