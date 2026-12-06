@@ -28,7 +28,7 @@
 | Borrado automático al mergear (`deleteBranchOnMerge`) | Desactivado (`false`) | Activado (`true`) |
 | Alertas de vulnerabilidades Dependabot | Desactivadas (`403`) | Activadas (`PUT .../vulnerability-alerts`) |
 | Protección de rama `main` | Sin protección (`404`) | Activada para dev individual (`Lint & Type-check`, `Tests (Python 3.11)`, `Weakness board smoke`, sin force-push/borrado) |
-| Higiene de datos privados en Git | `data/real_if/pablo_geacam_20260730_tobarra/` aún en `main` (`#157` Draft) e indexado en `wip` | Mergeada `#157` en `main`, desindexados `12` archivos en `wip/latam-au-campaign` y añadida exclusión en `.gitignore` (copia local respaldada en `data/real_if/private/`) |
+| Higiene de datos privados en Git | Perímetros privados heredados de Tobarra aún en `main` (`#157` Draft) e indexados en `wip` | Mergeada `#157` en `main`, desindexados `12` archivos en `wip/latam-au-campaign` y añadida exclusión en `.gitignore` (copia local respaldada en `data/real_if/private/`) |
 
 ---
 
