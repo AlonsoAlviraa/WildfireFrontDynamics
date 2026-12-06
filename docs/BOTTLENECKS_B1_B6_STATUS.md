@@ -1,7 +1,7 @@
-# Bottlenecks B1–B6 — status after goal pass (2026-08-10)
+# Bottlenecks B1–B6 — status after goal & audit passes (2026-08-10 · sync 2026-12-06)
 
 > **SSOT companion:** `docs/AUDIT_BOTTLENECKS_B1_B10_INDUSTRY.md` · gates: `docs/CURRENT_STATE.md`  
-> **Goal:** merge PRs (VisionSetil ML stack) + clear eng-controllable B2/B3; honest status on B1/B4/B5/B6.
+> **Goal:** clear eng-controllable B2/B3; honest status on B1/B4/B5/B6 and post-2026-09-29 remediation.
 
 | ID | Cuello | Sev. | Control eng | ETA | **Estado tras este goal** | Acción residual |
 |----|--------|------|-------------|-----|---------------------------|-----------------|
@@ -41,13 +41,15 @@ pytest tests/test_check_release_flags.py -q
 | GO_Q | **partial** (B1) |
 | Tobarra KEEP reopen | **false** (KILL) |
 
-## VisionSetil (merge side of this goal)
+## Sincronización 2026-12-06 (WildfireFrontDynamics)
 
 | Item | Status |
-|------|--------|
-| Stack execute-plan `99d05a8a` (11 PRs) | **MERGED** → `main` via [PR #24](https://github.com/AlonsoAlviraa/VisionSetil/pull/24) |
-| product_unlock | **false** |
-| E22 GPU train | still operator GAP |
+|---|---|
+| GitHub hygiene / governance | 101 `codex/*` PRs cerradas, tag `archive/codex-wfigs-2026-08`, PRs #157/#55 mergeadas, `#158` cerrada, protección en `main` |
+| B2/B3 fixes & tooling | Remediación técnica, tests de notebooks Colab y 0 errores críticos `ruff` en rama `wip/latam-au-campaign` / PR a `main` |
+| Datos locales auditados | `La Estrella` (15 KMZ), `Polán` (6 KMZ) y `PT-FireSprd v2.0` (`L2`: 1.584 con `duration_p > 0`, mediana `1,50 h`, 2024 sellado) |
+| Colab training kit | Plan `docs/COLAB_TRAINING_PLAN_2026-12-06.md` + `colab/00..02` verificados por tests |
+| H1 / `GO_Q` · CyL / CONAF | `GO_Q` sigue `partial` (sin acta tercero); CyL `AIP/4082` solo entregó polígono EFFIS estático; CONAF Carta 413/2026 → `ide.minagri.gob.cl` estático (`lab_ok_conaf=false`) |
 
 ## What this goal does **not** claim
 

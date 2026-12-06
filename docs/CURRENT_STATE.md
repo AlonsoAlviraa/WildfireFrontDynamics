@@ -109,3 +109,12 @@ python scripts/check_release_flags.py
 # expect: status=PASS exit=0
 pytest tests/test_check_release_flags.py tests/test_data_anchor_honesty.py tests/test_cli_operator.py tests/test_cli_usage_errors.py -q
 ```
+
+
+## 2026-12-06 Audit & Post-Sept7 Honesty Addendum
+
+- **GitHub & higiene (`2026-12-06`):** cerradas las `101` PRs apiladas `codex/*` (archivo preservado en tag `archive/codex-wfigs-2026-08`), mergeadas PRs `#157` y `#55`, cerrada `#158`, habilitada protección de `main` y alertas Dependabot, y desindexados los `12` archivos privados locales de Tobarra heredados (reubicados bajo `data/real_if/private/`).
+- **Recogida Kaggle `imagenet_lr01`:** `alonsoalviraaaa/wsts-audited-radial-imagenet-lr01-fold0-v2` (`uz9obf13`) completó en **`0.415172` VAL AP** (`0.41517247017143694`) @ paso `15000`, **`-0.026926`** respecto al padre RGB-mean (`0.442098` @ `15000`), `test_evaluated=false`, **RECHAZADO**.
+- **Tracking horario (`ListNet` vs `dormant6_1h_val`):** `HOURLY_LISTNET_RANKER_20260929.md` (`0.069924 / 0.097600 / 0.108421` TRAIN IoU) sigue por detrás de `dormant6_1h_val_v1` (`0.096221 / 0.103221 / 0.114498` VAL IoU) por conteos factorizados congelados (`603 / 276 / 71` ceros). Nuevo plan Colab + notebooks en [`colab/`](../colab/README.md) y [`docs/COLAB_TRAINING_PLAN_2026-12-06.md`](COLAB_TRAINING_PLAN_2026-12-06.md).
+- **Datos abiertos & correos:** CyL `AIP/4082/2026` entregó solo polígono estático EFFIS; CONAF Carta `413/2026` redirigió a `ide.minagri.gob.cl` estático (`lab_ok_conaf=false`); `PT-FireSprd v2.0` (`1.584` intervalos L2 `duration_p > 0`, `2024` sellado), `La Estrella` (`15` KMZ) y `Polán` (`6` KMZ) auditados para Track 1. Token local `~/.gmail-mcp/credentials.json` expiró el `2026-09-29` (`400 invalid_grant`); escaneo live Oct–Dic 2026 pendiente de re-autorización humana OAuth en [`GMAIL_REAUTH_RUNBOOK_2026-12-06.md`](GMAIL_REAUTH_RUNBOOK_2026-12-06.md).
+- **Límites vigentes intactos:** `GO_Q` sigue `partial` (sin acta de tercero real), `GO_MES+` sigue `false`, `sold_as_industry_0475` sigue `false`, conjuntos `TEST` sellados intactos.

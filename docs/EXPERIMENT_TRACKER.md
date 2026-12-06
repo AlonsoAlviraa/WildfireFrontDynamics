@@ -224,3 +224,11 @@ Scorecard: `docs/ML_LOOP_3WAY_SCORECARD.json`
 - Test IoU **0.2253** | Δ **+0.0755** | best_epoch 30 | flat vs v21 (0.2256/+0.076)
 - G1: FAIL | next: v27b T=3 last temporal shot then KILL if fail
 
+
+
+## 2026-12-06 Audit & Collection Sync
+
+- **WSTS Kaggle `imagenet_lr01` collected (`imagenet_lr01-uz9obf13`):** `best_validation_ap = 0.41517247017143694` @ `best_step = 15000`, `test_evaluated = false`, `checkpoint_sha256 = def5e7185801f3a6928a307fd71d9f6ee7975deb17231e72667dd2b078d1f38d`. Worse by `-0.0269259` than parent (`0.4420984000355214`) -> **REJECTED**.
+- **Hourly Track 1 baseline retained:** `dormant6_1h_val_v1` (`0.096221 / 0.103221 / 0.114498` +1/+2/+3 h VAL IoU) remains leader ahead of `ListNet` (`0.069924 / 0.097600 / 0.108421` TRAIN IoU). Differentiable joint U-Net roadmap + Colab notebooks ready (`colab/01_hourly_joint_train_val.ipynb`).
+- **Audited local Iberian datasets:** `La Estrella (2024450280)` (15 valid progression KMZ), `Polan (2025450463)` (6 KMZ), and `PT-FireSprd v2.0` (`L2`: 1,584 intervals with `duration_p > 0`, median `1.50 h`; 2024 sealed) documented in `docs/AUDIT_LA_ESTRELLA_POLAN_PT_V2_2026-12-06.md`.
+- **Google Colab training kit & validation:** Added `colab/00_preflight_subscription_and_env.ipynb`, `colab/01_hourly_joint_train_val.ipynb`, `colab/02_wsts_fold0_and_12fold_audited.ipynb`, and `tests/test_colab_notebooks.py`.
