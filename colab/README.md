@@ -1,19 +1,25 @@
 # Colab Training Kit — WildfireFrontDynamics
 
-Notebooks ejecutables y auditables para entrenar en **Google Colab (T4 / L4 / A100)** respetando el sellado de splits y la trazabilidad SHA-256 del repositorio.
+Notebooks ejecutables y auditables para entrenar en **Google Colab AI Ultra (`1.373,4 CCUs`, `20 TB Drive`, ejecución en segundo plano hasta 24 h)** respetando el sellado de splits, controles de física constante (`OpenReview Sep 2026`), política de licencias `MIT / CC BY 4.0` y trazabilidad SHA-256 del repositorio.
 
 ## Archivos
 
-| Notebook | Propósito | GPU recomendada | TEST protegido |
-|---|---|---|---|
-| `00_preflight_subscription_and_env.ipynb` | Detecta GPU/VRAM/CUDA/disco, verifica montaje de Google Drive, valida `KAGGLE_*` en Colab Secrets y calcula presupuesto de CCUs según tu plan. | Cualquiera (CPU/T4/L4) | N/A |
-| `01_hourly_joint_train_val.ipynb` | **Track 1 (Prioridad 1):** entrenamiento conjunto diferenciable +1/+2/+3 h en GOFER (17 TRAIN / 5 VAL) para superar el cuello de conteos congelados (603 ceros en `ListNet`), con checkpoints por época a Drive. | **L4 (24 GB)** | 6 incendios GOFER 2021 y PT 2024 **nunca descargados/abiertos** |
-| `02_wsts_fold0_and_12fold_audited.ipynb` | **Track 2:** Fold-0 VAL (`imagenet_bce` o `WSTSSMPTempNet` ya corregido) usando `wfd-wsts-fold0-trainval-hdf5-v1`, restauración estricta de `model.train()` y puerta bloqueada para 12-fold oficial (`RECIPE_FROZEN=True`). | **L4** (Fold-0) · **L4/A100** (12-fold) | 2021 **excluido** en Fold-0; 12-fold exige receta congelada SHA-256 |
+| Notebook | Propósito | GPU recomendada | CCUs est. | TEST / Licencia protegidos |
+|---|---|---|---|---|
+| `00_preflight_subscription_and_env.ipynb` | Detecta GPU/VRAM/CUDA/disco, verifica montaje de Google Drive, valida `KAGGLE_*` en Colab Secrets y calcula presupuesto de CCUs. | CPU / T4 | ~1 | N/A |
+| `01_hourly_joint_train_val.ipynb` | Baseline U-Net conjunto diferenciable +1/+2/+3 h en GOFER (17 TRAIN / 5 VAL). | L4 (24 GB) | ~5 | 6 incendios GOFER 2021 y PT 2024 **sellados** |
+| `02_wsts_fold0_and_12fold_audited.ipynb` | Baseline Fold-0 VAL (`imagenet_bce` / `smp_temp`) y puerta bloqueada para 12-fold. | L4 / A100 | ~10 | 2021 excluido en Fold-0; `RECIPE_FROZEN=False` |
+| `03_datasets_drive_20tb_staging.ipynb` | Staging verificado en Drive 20 TB (`PyroStack` safe years, `GOFER -> /content/data/hourly_v1`, `PT-FireSprd v2.0`, `ZAFM 10m`, `PT LFMC`, `WSTS_v2` HTTP-range selectivo y Kaggle Fold-0) + `dataset_leakage_firewall_v1.json`. | CPU High-RAM / T4 | ~5–10 | `ALLOW_NON_COMMERCIAL=False` (`DailyWildfireCAN` aislado en `research_nc_only/`); `156.21 GB WSTS_v2.zip` protegido |
+| `04_track1_rh_nbnet_hourly.ipynb` | **Track 1 Breakthrough:** `RH-NBNet` (Eikonal Randers-Finsler diferenciable + Soft Hurdle end-to-end) + `FireGraphNet` + pretrain `PyroStack` + controles `constant`/`shuffled`. | L4 → A100-80GB | ~50–75 | 6 GOFER 2021 TEST y PT 2024 **sellados**; meta > `0.0962 / 0.1032 / 0.1145` |
+| `05_track2_wsts_utae_ar_12fold.ipynb` | **Track 2 Breakthrough:** `PhysicsGatedUTAEAR` (Stems por modalidad + `RelativeLTAE2d` + `ConvGRU AR` + `WCAB/SCAB` + `Shearlet` + `D4 TTA` + calibración de área) + controles `constant`/`shuffled` → puerta 12-fold en A100-80GB. | L4 (Fold-0) → A100-80GB (12-fold) | ~140–195 | 2021 **excluido** en Fold-0; `RECIPE_FROZEN=False` hasta superar `0.455217` AP + controles |
+| `06_track3_fcer_dudes_calibration.ipynb` | **Track 3 UQ:** Evaluación en banda frontera `FCER` ($1\times\text{ASD}$) + destilación 1-paso `DUDES` + contrato SHA-256 `wfd_calibration_fit_contract_v1`. | L4 | ~20–30 | Solo VAL por evento; rompe el suelo histórico `0.6990` |
 
-## Setup en 3 minutos dentro de Google Colab
+## Setup rápido en Google Colab AI Ultra
 
-1. Abre el notebook desde GitHub o súbelo a Colab → *Entorno de ejecución → Cambiar tipo de entorno de ejecución → L4 GPU*.
-2. En el panel izquierdo de Colab (**Secrets / 🔑**), crea las variables:
-   - `KAGGLE_USERNAME` y `KAGGLE_KEY` (o `KAGGLE_GPU_USERNAME` / `KAGGLE_GPU_API_TOKEN` para los slugs privados de `alonsoalviraaaa`).
-3. Ejecuta primero `00_preflight_subscription_and_env.ipynb` y anota tu saldo visible de Compute Units en *Colab → Resources*.
-4. **No entrenes leyendo HDF5 desde Google Drive** (latencia alta = quema de CCUs en espera de disco): descarga siempre los datasets en `/content/data` y guarda únicamente checkpoints, recibos JSON y logs en `/content/drive/MyDrive/WildfireFrontDynamics_runs/`.
+1. Genera los enlaces directos a GitHub o usa `google-colab-cli` (Linux/macOS/WSL) con:
+   ```bash
+   python scripts/colab_cli_helper.py
+   ```
+2. Abre primero `03_datasets_drive_20tb_staging.ipynb` → *Entorno de ejecución → GPU L4 / High-RAM* (recuerda aceptar una vez el modal de Términos de Servicio de Colab si aparece).
+3. En **Secrets (🔑)** de Colab añade `KAGGLE_USERNAME` y `KAGGLE_KEY` para descargar el archivo comprimido único `alonsoalviraaaa/wfd-wsts-fold0-trainval-hdf5-v1` (fallback `alonsoalvira/...`, y en Fase 2B `grokalonso/wfd-wsts-allfold-hdf5-v1`) al cache de Drive y extraerlo al disco NVMe `/content/data`.
+4. **Regla de oro I/O:** Nunca entrenes leyendo HDF5 ni 2,400+ NPZs sueltos desde Drive FUSE; `03` empaqueta `hourly_v1.tar` y conserva `wsts_fold0` como ZIP único en Drive, mientras `04..05` los extraen a `/content/data` (NVMe) y persisten solo checkpoints, recibos JSON y resúmenes VAL en `/content/drive/MyDrive/WildfireFrontDynamics_runs/`.

@@ -1,0 +1,370 @@
+"""RH-NBNet: Randers-Hurdle Narrow-Band Network for sub-daily wildfire growth (+1/+2/+3h).
+
+Breaks the hourly stationary-collapse bottleneck (603 zero-area ListNet predictions)
+by coupling:
+1. A narrow-band candidate zone (Omega_nb ahead of active perimeter dOmega_t) +
+   Fire-Conditioned Dual-Stream Gating.
+2. Directional WCAB/SCAB attention bias + Shearlet/DCT/WHT residual encoder blocks.
+3. A Differentiable Randers-Finsler Eikonal PDE core (physics_eikonal.py) producing
+   one single-valued arrival-time field T(x) -> monotone Truncated SDF level sets
+   across +1/+2/+3h (guaranteeing Omega_{t+1} subseteq Omega_{t+2} subseteq Omega_{t+3}).
+4. A decoupled Joint End-to-End Soft Hurdle Head (p_act * q_cond) whose dormant
+   frames train only the reactivation hurdle p_act (with zero gradient back into
+   the conditional Eikonal velocity tensor (G, b)).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional as functional
+
+from wildfire_front.ml.physics_attention import (
+    DirectionalAttentionBias,
+    FireConditionedDualStreamGate,
+    ShearletSpectralResidualBlock,
+)
+from wildfire_front.ml.physics_controls import ControlMode, apply_physics_control
+from wildfire_front.ml.physics_eikonal import (
+    DifferentiableRandersEikonal,
+    arrival_time_to_tsdf,
+)
+
+
+def _group_count(channels: int, maximum: int = 8) -> int:
+    for groups in range(min(maximum, channels), 0, -1):
+        if channels % groups == 0:
+            return groups
+    return 1
+
+
+@dataclass(frozen=True)
+class RHNBNetSpec:
+    """Architecture specification for Track 1 Randers-Hurdle Narrow-Band Net."""
+
+    in_channels: int = 11  # Matches wildfire_front.ml.hourly_front.FEATURES[:-1] (+ optional covs)
+    base_channels: int = 32
+    horizons: tuple[float, ...] = (1.0, 2.0, 3.0)
+    tsdf_tau: float = 3.0
+    eikonal_iters: int = 36
+    eikonal_dx: float = 1.0
+    eikonal_t_max: float = 20.0
+    max_spot_logit: float = 2.0
+    control_mode: ControlMode = "none"
+
+
+class _ConvBlock(nn.Module):
+    def __init__(self, in_ch: int, out_ch: int) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_group_count(out_ch), out_ch),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(out_ch, out_ch, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(_group_count(out_ch), out_ch),
+            nn.SiLU(inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class RandersHurdleNBNet(nn.Module):
+    """Joint differentiable multi-horizon (+1/+2/+3h) Randers-Finsler Hurdle network."""
+
+    def __init__(self, spec: RHNBNetSpec = RHNBNetSpec()) -> None:
+        super().__init__()
+        self.spec = spec
+        c = spec.base_channels
+        self.stem = _ConvBlock(spec.in_channels + 2, c)  # + current_mask + candidate_mask
+        self.dual_gate = FireConditionedDualStreamGate(c)
+        self.wind_attn = DirectionalAttentionBias(c, radius=2, num_heads=4)
+        self.slope_attn = DirectionalAttentionBias(c, radius=2, num_heads=4)
+
+        self.enc2 = _ConvBlock(c, c * 2)
+        self.shearlet = ShearletSpectralResidualBlock(c * 2, num_orientations=8, shearlet_kernel_size=7)
+        self.bottleneck = _ConvBlock(c * 2, c * 4)
+
+        self.up2 = _ConvBlock(c * 4 + c * 2, c * 2)
+        self.up1 = _ConvBlock(c * 2 + c, c)
+
+        # 5 channels -> (l00, l10, l11, ux, uy)
+        self.eikonal_param_head = nn.Conv2d(c, 5, kernel_size=1)
+        self.eikonal = DifferentiableRandersEikonal(
+            dx=spec.eikonal_dx,
+            t_max=spec.eikonal_t_max,
+            num_iters=spec.eikonal_iters,
+        )
+
+        # Monotone TSDF -> conditional logit scale & bounded spotting residual per horizon
+        num_h = len(spec.horizons)
+        self.log_beta = nn.Parameter(torch.zeros(1, num_h, 1, 1))
+        self.spot_head = nn.Conv2d(c, num_h, kernel_size=1)
+        nn.init.zeros_(self.spot_head.weight)
+        if self.spot_head.bias is not None:
+            nn.init.zeros_(self.spot_head.bias)
+
+        # Reactivation hurdle gate p_act(dt) conditioned on pooled bottleneck + narrowband TSDF readiness
+        self.hurdle_mlp = nn.Sequential(
+            nn.Linear(c * 4 + num_h * 2, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, num_h),
+        )
+
+    def _derive_dir_vectors(
+        self,
+        features: torch.Tensor,
+        wind_xy: torch.Tensor | None,
+        slope_xy: torch.Tensor | None,
+        seed: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, _, height, width = features.shape
+        device, dtype = features.device, features.dtype
+        if wind_xy is None:
+            # Fall back to outward perimeter normal (channels 5, 6 in hourly_front.FEATURES)
+            w_xy = features[:, 5:7] if features.shape[1] >= 7 else torch.zeros(
+                (batch, 2, height, width), device=device, dtype=dtype
+            )
+        else:
+            w_xy = wind_xy
+        if slope_xy is None:
+            s_xy = torch.zeros((batch, 2, height, width), device=device, dtype=dtype)
+        else:
+            s_xy = slope_xy
+        w_xy = apply_physics_control(w_xy, self.spec.control_mode, seed=seed)
+        s_xy = apply_physics_control(s_xy, self.spec.control_mode, seed=seed + 17)
+        return w_xy, s_xy
+
+    def forward(
+        self,
+        features: torch.Tensor,
+        current_mask: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        *,
+        wind_xy: torch.Tensor | None = None,
+        slope_xy: torch.Tensor | None = None,
+        horizons: tuple[float, ...] | list[float] | None = None,
+        control_seed: int = 1337,
+    ) -> dict[str, torch.Tensor]:
+        """Compute arrival time, monotone multi-horizon TSDF, conditional q, hurdle p_act, and marginal p."""
+        if features.ndim != 4:
+            raise ValueError(f"Expected features [B, C, H, W], got {tuple(features.shape)}")
+        if current_mask.shape != (features.shape[0], 1, features.shape[2], features.shape[3]):
+            raise ValueError("current_mask must match [B, 1, H, W]")
+        if candidate_mask.shape != current_mask.shape:
+            raise ValueError("candidate_mask must match [B, 1, H, W]")
+
+        h_tuple = tuple(self.spec.horizons if horizons is None else horizons)
+        if len(h_tuple) != len(self.spec.horizons):
+            raise ValueError(f"Expected {len(self.spec.horizons)} horizons, got {len(h_tuple)}")
+
+        w_xy, s_xy = self._derive_dir_vectors(features, wind_xy, slope_xy, control_seed)
+
+        x_in = torch.cat((features, current_mask, candidate_mask), dim=1)
+        e1 = self.stem(x_in)
+        e1 = self.dual_gate(e1, current_mask)
+        e1 = self.wind_attn(e1, w_xy)
+        e1 = self.slope_attn(e1, s_xy)
+
+        e2 = self.enc2(functional.max_pool2d(e1, kernel_size=2))
+        e2 = self.shearlet(e2)
+        b = self.bottleneck(functional.max_pool2d(e2, kernel_size=2))
+
+        u2 = functional.interpolate(b, size=e2.shape[-2:], mode="bilinear", align_corners=False)
+        d2 = self.up2(torch.cat((u2, e2), dim=1))
+        u1 = functional.interpolate(d2, size=e1.shape[-2:], mode="bilinear", align_corners=False)
+        d1 = self.up1(torch.cat((u1, e1), dim=1))
+
+        raw_eik = self.eikonal_param_head(d1)
+        # Apply control_mode to directional drift channels (3, 4) when testing physics controls
+        if self.spec.control_mode != "none":
+            ctrl_drift = apply_physics_control(
+                raw_eik[:, 3:5], self.spec.control_mode, seed=control_seed + 31
+            )
+            raw_eik = torch.cat((raw_eik[:, :3], ctrl_drift), dim=1)
+
+        arrival_time, g_tensor, b_vec = self.eikonal(raw_eik, current_mask)
+        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+
+        beta = torch.exp(self.log_beta).clamp(0.15, 6.0).to(dtype=tsdf.dtype, device=tsdf.device)
+        spot_res = self.spec.max_spot_logit * torch.tanh(self.spot_head(d1))
+        cond_logits = (-tsdf / beta) + spot_res
+        cond_prob = torch.sigmoid(cond_logits) * candidate_mask
+
+        # Couple spatial readiness from detached TSDF so dormant frames never leak gradients into (G, b)
+        neg_tsdf_nb = torch.where(
+            candidate_mask > 0.5,
+            -tsdf.detach(),
+            torch.full_like(tsdf, -self.spec.tsdf_tau),
+        )
+        max_readiness = neg_tsdf_nb.amax(dim=(-2, -1))
+        mean_readiness = (neg_tsdf_nb * candidate_mask).sum(dim=(-2, -1)) / candidate_mask.sum(
+            dim=(-2, -1)
+        ).clamp_min(1.0)
+        b_pool = b.mean(dim=(-2, -1))
+        hurdle_logits = self.hurdle_mlp(torch.cat((b_pool, max_readiness, mean_readiness), dim=1))
+        p_active = torch.sigmoid(hurdle_logits)
+        marginal_prob = p_active.unsqueeze(-1).unsqueeze(-1) * cond_prob
+
+        return {
+            "arrival_time": arrival_time,
+            "tsdf": tsdf,
+            "cond_logits": cond_logits,
+            "cond_prob": cond_prob,
+            "hurdle_logits": hurdle_logits,
+            "p_active": p_active,
+            "marginal_prob": marginal_prob,
+            "g_tensor": g_tensor,
+            "b_vec": b_vec,
+        }
+
+
+def soft_lovasz_hinge(logits: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Lovasz-hinge binary IoU surrogate on valid narrow-band pixels per batch slice."""
+    flat_logits = logits[mask]
+    flat_labels = labels[mask]
+    if flat_logits.numel() == 0:
+        return logits.sum() * 0.0
+    signs = 2.0 * flat_labels - 1.0
+    errors = 1.0 - flat_logits * signs
+    errors_sorted, perm = torch.sort(errors, descending=True)
+    gt_sorted = flat_labels[perm]
+    total_pos = gt_sorted.sum()
+    inter = total_pos - gt_sorted.cumsum(0)
+    union = total_pos + (1.0 - gt_sorted).cumsum(0)
+    jaccard = 1.0 - inter / union.clamp_min(1.0)
+    if jaccard.numel() > 1:
+        jaccard = torch.cat((jaccard[:1], jaccard[1:] - jaccard[:-1]))
+    return torch.dot(functional.relu(errors_sorted), jaccard)
+
+
+class DecoupledRandersHurdleLoss(nn.Module):
+    """End-to-end decoupled hurdle + conditional Focal-Tversky + TSDF + Lovasz loss.
+
+    Guarantees that dormant frames (target_growth_area == 0) ONLY supervise the
+    reactivation hurdle p_act and detached marginal probabilities, never sending
+    velocity-crushing gradients into the Randers-Finsler Eikonal solver (G, b).
+    """
+
+    def __init__(
+        self,
+        *,
+        tversky_alpha: float = 0.35,
+        tversky_beta: float = 0.65,
+        tversky_gamma: float = 1.5,
+        w_hurdle: float = 0.5,
+        w_tversky: float = 1.0,
+        w_tsdf: float = 0.25,
+        w_lovasz: float = 0.25,
+        w_marginal_bce: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.tversky_alpha = tversky_alpha
+        self.tversky_beta = tversky_beta
+        self.tversky_gamma = tversky_gamma
+        self.w_hurdle = w_hurdle
+        self.w_tversky = w_tversky
+        self.w_tsdf = w_tsdf
+        self.w_lovasz = w_lovasz
+        self.w_marginal_bce = w_marginal_bce
+
+    def forward(
+        self,
+        outputs: dict[str, torch.Tensor],
+        target_growth_mask: torch.Tensor,
+        candidate_mask: torch.Tensor,
+        *,
+        target_tsdf: torch.Tensor | None = None,
+        sample_weights: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute total loss and decoupled components."""
+        cond_logits = outputs["cond_logits"]
+        cond_prob = outputs["cond_prob"]
+        tsdf = outputs.get("tsdf")
+        hurdle_logits = outputs["hurdle_logits"]
+        p_active = outputs["p_active"]
+
+        if target_growth_mask.shape != cond_logits.shape:
+            raise ValueError(
+                f"Expected target_growth_mask shape {tuple(cond_logits.shape)}, got {tuple(target_growth_mask.shape)}"
+            )
+
+        target_pos = (target_growth_mask * candidate_mask).clamp(0.0, 1.0)
+        area_per_horizon = target_pos.sum(dim=(-2, -1))  # [B, K]
+        is_active = area_per_horizon > 0.0  # [B, K]
+        is_active_f = is_active.to(dtype=hurdle_logits.dtype)
+
+        # 1. Focal loss on origin-horizon reactivation gate
+        h_bce = functional.binary_cross_entropy_with_logits(
+            hurdle_logits, is_active_f, reduction="none"
+        )
+        pt = torch.where(is_active, p_active, 1.0 - p_active)
+        hurdle_loss_map = ((1.0 - pt).pow(2.0)) * h_bce
+        if sample_weights is not None:
+            w_view = sample_weights.view(-1, 1).to(dtype=hurdle_loss_map.dtype)
+            hurdle_loss = (hurdle_loss_map * w_view).mean()
+        else:
+            hurdle_loss = hurdle_loss_map.mean()
+
+        # 2. Conditional spatial loss restricted strictly to ACTIVE origin-horizon pairs
+        active_mask_4d = is_active.unsqueeze(-1).unsqueeze(-1) & (candidate_mask > 0.5)
+        active_count = is_active_f.sum().clamp_min(1.0)
+
+        tp = (cond_prob * target_pos * candidate_mask).sum(dim=(-2, -1))
+        fp = (cond_prob * (1.0 - target_pos) * candidate_mask).sum(dim=(-2, -1))
+        fn = ((1.0 - cond_prob) * target_pos * candidate_mask).sum(dim=(-2, -1))
+        tversky = (tp + 1e-4) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1e-4)
+        ftversky_map = torch.pow(1.0 - tversky, self.tversky_gamma)
+        tversky_loss = (ftversky_map * is_active_f).sum() / active_count
+
+        if tsdf is not None and target_tsdf is not None:
+            act_f = active_mask_4d.to(dtype=tsdf.dtype)
+            tsdf_loss = (
+                functional.smooth_l1_loss(tsdf, target_tsdf, reduction="none") * act_f
+            ).sum() / act_f.sum().clamp_min(1.0)
+        else:
+            tsdf_loss = cond_logits.sum() * 0.0
+
+        lovasz_loss = soft_lovasz_hinge(cond_logits, target_pos, active_mask_4d)
+
+        # 3. Marginal probability calibration: detach cond_prob on dormant slices!
+        cond_for_marginal = torch.where(
+            is_active.unsqueeze(-1).unsqueeze(-1),
+            cond_prob,
+            cond_prob.detach(),
+        )
+        marginal = (p_active.unsqueeze(-1).unsqueeze(-1) * cond_for_marginal).clamp(1e-6, 1.0 - 1e-6)
+        nb_f = (candidate_mask > 0.5).expand_as(marginal).float()
+        with torch.amp.autocast(marginal.device.type, enabled=False):
+            m_bce = (
+                functional.binary_cross_entropy(
+                    marginal.float(), target_pos.float(), reduction="none"
+                )
+                * nb_f
+            ).sum() / nb_f.sum().clamp_min(1.0)
+
+        total = (
+            self.w_hurdle * hurdle_loss
+            + self.w_tversky * tversky_loss
+            + self.w_tsdf * tsdf_loss
+            + self.w_lovasz * lovasz_loss
+            + self.w_marginal_bce * m_bce
+        )
+        return {
+            "total": total,
+            "hurdle_focal": hurdle_loss,
+            "cond_tversky": tversky_loss,
+            "cond_tsdf": tsdf_loss,
+            "cond_lovasz": lovasz_loss,
+            "marginal_bce": m_bce,
+        }
+
+
+__all__ = [
+    "DecoupledRandersHurdleLoss",
+    "RHNBNetSpec",
+    "RandersHurdleNBNet",
+    "soft_lovasz_hinge",
+]

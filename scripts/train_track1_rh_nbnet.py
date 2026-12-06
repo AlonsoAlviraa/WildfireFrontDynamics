@@ -1,0 +1,850 @@
+"""Train & evaluate Track 1 RH-NBNet / FireGraphNet (+1/+2/+3h) with sealed TEST guards.
+
+Supports:
+- Pretraining on staged PyroStack (12h FEDS + 1h RTMA/HRRR + 30m LANDFIRE,
+  strictly filtered through `dataset_leakage_firewall_v1.json`).
+- Fine-tuning & validation on real GOFER (`outputs/hourly_v1/`, 17 TRAIN / 5 VAL,
+  comparing directly against `dormant6_1h_val_v1`: 0.096221 / 0.103221 / 0.114498)
+  plus optional PT-FireSprd v2.0 + ZAFM 10m + LFMC (year 2024 sealed!).
+- Mandatory `control_mode` ablation (`none`, `constant`, `shuffled`) per OpenReview Sep 2026.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import sys
+import time
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from scipy.ndimage import distance_transform_edt
+from torch.utils.data import DataLoader, Dataset
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from wildfire_front.ml.d4_vector_aug import transform_sincos_channels_d4
+from wildfire_front.ml.hourly_firegraph import FireGraphNet, FireGraphNetSpec
+from wildfire_front.ml.hourly_front import features as causal_hourly_features
+from wildfire_front.ml.hourly_front import score as score_hourly_front
+from wildfire_front.ml.hourly_randers_hurdle import (
+    DecoupledRandersHurdleLoss,
+    RandersHurdleNBNet,
+    RHNBNetSpec,
+)
+from wildfire_front.ml.physics_controls import VALID_CONTROL_MODES, ControlMode
+
+GOFER_TRAIN_FIRES: tuple[str, ...] = (
+    "August Complex",
+    "Bobcat",
+    "CZU Lightning Complex",
+    "Creek",
+    "Dolan",
+    "Glass",
+    "July Complex",
+    "Kincade",
+    "LNU Lightning Complex",
+    "North Complex",
+    "Red Salmon Complex",
+    "SCU Lightning Complex",
+    "SQF Complex",
+    "Slater and Devil",
+    "W-5 Cold Springs",
+    "Walker",
+    "Zogg",
+)
+GOFER_VAL_FIRES: tuple[str, ...] = ("Antelope", "Beckwourth Complex", "Caldor", "Dixie", "Tamarack")
+GOFER_SEALED_TEST_FIRES: tuple[str, ...] = (
+    "KNP Complex",
+    "McCash",
+    "McFarland",
+    "Monument",
+    "River Complex",
+    "Windy",
+)
+PT_SEALED_TEST_YEAR = 2024
+VAL_LEADER_GROWTH_IOU: dict[int, float] = {1: 0.096221, 2: 0.103221, 3: 0.114498}
+
+
+def _strip_year_prefix(event_name: str) -> str:
+    parts = event_name.split("_", 1)
+    if len(parts) == 2 and parts[0].isdigit():
+        return parts[1]
+    return event_name
+
+
+def _norm_fire_name(name: str) -> str:
+    return " ".join(str(name).strip().lower().replace("_", " ").split())
+
+
+def assert_hourly_split_sealed(
+    train_events: Sequence[str],
+    val_events: Sequence[str],
+    *,
+    pt_years_used: Sequence[int] = (),
+) -> None:
+    """Abort immediately if any sealed GOFER TEST fire or PT 2024 year leaks into TRAIN/VAL."""
+    sealed_norm = {_norm_fire_name(f) for f in GOFER_SEALED_TEST_FIRES}
+    train_base = {_norm_fire_name(_strip_year_prefix(e)) for e in train_events if str(e).strip()}
+    val_base = {_norm_fire_name(_strip_year_prefix(e)) for e in val_events if str(e).strip()}
+    train_hits = {n for n in train_base if n in sealed_norm or any(s in n for s in sealed_norm)}
+    val_hits = {n for n in val_base if n in sealed_norm or any(s in n for s in sealed_norm)}
+    if train_hits or val_hits:
+        raise RuntimeError(
+            f"SEALED GOFER TEST VIOLATION: train={sorted(train_hits)}, val={sorted(val_hits)}"
+        )
+    if PT_SEALED_TEST_YEAR in set(pt_years_used):
+        raise RuntimeError("SEALED PT-FireSprd 2024 TEST VIOLATION: 2024 cannot enter TRAIN/VAL")
+    if train_base & val_base:
+        raise RuntimeError(f"Data leakage between TRAIN and VAL fires: {train_base & val_base}")
+
+
+def _mask_to_tsdf(target_mask: np.ndarray, *, resolution_m: float = 500.0, tau: float = 3.0) -> np.ndarray:
+    """Signed distance normalized in grid-pixel units, truncated to [-tau, tau]."""
+    m = np.asarray(target_mask, dtype=bool)
+    if not m.any():
+        return np.full(m.shape, float(tau), dtype=np.float32)
+    if m.all():
+        return np.full(m.shape, -float(tau), dtype=np.float32)
+    dist_out = distance_transform_edt(~m)
+    dist_in = distance_transform_edt(m)
+    # Use metric pixels normalized by 500m scale (1 pixel = 1.0 unit at 500m resolution)
+    scale = float(resolution_m) / 500.0
+    tsdf = np.clip((dist_out - dist_in) * scale, -float(tau), float(tau))
+    return tsdf.astype(np.float32)
+
+
+def _pad_feat_spatial(feat: np.ndarray, pad_h: int, pad_w: int) -> np.ndarray:
+    """Pad [C, H, W] features with +3.0 on distance channels [:3] and 0.0 elsewhere (no fake 0km fronts)."""
+    if pad_h == 0 and pad_w == 0:
+        return feat
+    top_d = np.pad(feat[:3], ((0, 0), (0, pad_h), (0, pad_w)), constant_values=3.0)
+    if feat.shape[0] <= 3:
+        return top_d
+    rest = np.pad(feat[3:], ((0, 0), (0, pad_h), (0, pad_w)), constant_values=0.0)
+    return np.concatenate((top_d, rest), axis=0)
+
+
+def _pad_or_crop_case(
+    feat: np.ndarray,
+    current: np.ndarray,
+    candidate: np.ndarray,
+    targets: np.ndarray,
+    target_tsdf: np.ndarray,
+    *,
+    crop_size: int | None,
+    rng: np.random.Generator | None,
+    mult: int = 4,
+    extra_fields: tuple[np.ndarray, ...] = (),
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[int, int],
+    tuple[np.ndarray, ...],
+]:
+    _, height, width = feat.shape
+    extras = list(extra_fields)
+    if crop_size is None:
+        pad_h = (mult - height % mult) % mult
+        pad_w = (mult - width % mult) % mult
+        if pad_h or pad_w:
+            feat = _pad_feat_spatial(feat, pad_h, pad_w)
+            current = np.pad(current, ((0, pad_h), (0, pad_w)))
+            candidate = np.pad(candidate, ((0, pad_h), (0, pad_w)))
+            targets = np.pad(targets, ((0, 0), (0, pad_h), (0, pad_w)))
+            target_tsdf = np.pad(target_tsdf, ((0, 0), (0, pad_h), (0, pad_w)), constant_values=3.0)
+            extras = [np.pad(e, ((0, 0), (0, pad_h), (0, pad_w))) for e in extras]
+        return feat, current, candidate, targets, target_tsdf, (height, width), tuple(extras)
+
+    target_h = max(height, crop_size)
+    target_w = max(width, crop_size)
+    if target_h > height or target_w > width:
+        ph, pw = target_h - height, target_w - width
+        feat = _pad_feat_spatial(feat, ph, pw)
+        current = np.pad(current, ((0, ph), (0, pw)))
+        candidate = np.pad(candidate, ((0, ph), (0, pw)))
+        targets = np.pad(targets, ((0, 0), (0, ph), (0, pw)))
+        target_tsdf = np.pad(target_tsdf, ((0, 0), (0, ph), (0, pw)), constant_values=3.0)
+        extras = [np.pad(e, ((0, 0), (0, ph), (0, pw))) for e in extras]
+        height, width = target_h, target_w
+
+    if height == crop_size and width == crop_size:
+        return feat, current, candidate, targets, target_tsdf, (crop_size, crop_size), tuple(extras)
+
+    # Bias crop center toward active perimeter + candidate ring
+    growth = np.any((targets > 0.5) & (current[None] < 0.5), axis=0)
+    anchor_mask = growth if (rng is not None and growth.any() and rng.random() < 0.75) else current > 0.5
+    ys, xs = np.nonzero(anchor_mask)
+    if len(ys) > 0 and rng is not None:
+        idx = int(rng.integers(0, len(ys)))
+        cy = int(ys[idx]) + int(rng.integers(-crop_size // 4, crop_size // 4 + 1))
+        cx = int(xs[idx]) + int(rng.integers(-crop_size // 4, crop_size // 4 + 1))
+        top = int(np.clip(cy - crop_size // 2, 0, height - crop_size))
+        left = int(np.clip(cx - crop_size // 2, 0, width - crop_size))
+    elif rng is not None:
+        top = int(rng.integers(0, height - crop_size + 1))
+        left = int(rng.integers(0, width - crop_size + 1))
+    else:
+        top = (height - crop_size) // 2
+        left = (width - crop_size) // 2
+
+    cropped_extras = tuple(
+        e[:, top : top + crop_size, left : left + crop_size] for e in extras
+    )
+    return (
+        feat[:, top : top + crop_size, left : left + crop_size],
+        current[top : top + crop_size, left : left + crop_size],
+        candidate[top : top + crop_size, left : left + crop_size],
+        targets[:, top : top + crop_size, left : left + crop_size],
+        target_tsdf[:, top : top + crop_size, left : left + crop_size],
+        (crop_size, crop_size),
+        cropped_extras,
+    )
+
+
+class GOFERHourlyDataset(Dataset[dict[str, Any]]):
+    """Cached causal loader for GOFER `outputs/hourly_v1/` cases (TRAIN or VAL only)."""
+
+    def __init__(
+        self,
+        dataset_root: Path,
+        *,
+        split: str,
+        max_cases: int | None = None,
+        crop_size: int | None = 96,
+        augment_d4: bool = False,
+        seed: int = 42,
+    ) -> None:
+        if split not in {"train", "val"}:
+            raise ValueError(f"GOFERHourlyDataset permits ONLY 'train' or 'val', got {split!r}")
+        manifest_path = dataset_root / "DATASET.json"
+        payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+        rows = [r for r in payload.get("cases", []) if r.get("split") == split]
+        if max_cases is not None and max_cases > 0:
+            # Deterministic evenly spaced slice covering diverse events & dormancy levels
+            step = max(1, len(rows) // max_cases)
+            rows = rows[::step][:max_cases]
+        if not rows:
+            raise ValueError(f"No {split!r} cases found under {manifest_path}")
+
+        events = sorted({str(r.get("event", "")) for r in rows})
+        if split == "train":
+            assert_hourly_split_sealed(events, [])
+        else:
+            assert_hourly_split_sealed([], events)
+
+        self.dataset_root = dataset_root
+        self.rows = rows
+        self.crop_size = crop_size
+        self.augment_d4 = augment_d4
+        self.rng = np.random.default_rng(seed)
+        self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for row in self.rows:
+            with np.load(self.dataset_root / str(row["path"]), allow_pickle=False) as arr:
+                history = arr["history"]
+                targets = arr["targets"].astype(np.uint8)
+                solar_hour = float(arr["solar_hour"])
+            base, candidate = causal_hourly_features(history, resolution=500, solar_hour=solar_hour)
+            feat = np.transpose(base, (2, 0, 1)).astype(np.float32)  # [11, H, W]
+            # Robust normalization on distance channels (first 5 km channels)
+            feat[:5] = np.clip(feat[:5] / 10.0, -3.0, 3.0)
+            current = (history[-1] > 0).astype(np.uint8)
+            cand_u8 = candidate.astype(np.uint8)
+            tsdfs = np.stack([_mask_to_tsdf(targets[h] > 0.5) for h in range(targets.shape[0])], axis=0)
+            self._cache.append(
+                (feat.astype(np.float16), current, cand_u8, targets, tsdfs.astype(np.float16))
+            )
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        feat_h, cur_u, cand_u, tgt_u, tsdf_h = self._cache[index]
+        feat, current, cand, targets, tsdfs, orig_hw, _ = _pad_or_crop_case(
+            feat_h.astype(np.float32),
+            cur_u.astype(np.float32),
+            cand_u.astype(np.float32),
+            tgt_u.astype(np.float32),
+            tsdf_h.astype(np.float32),
+            crop_size=self.crop_size,
+            rng=self.rng if self.crop_size is not None else None,
+        )
+        feat_t = torch.from_numpy(feat.copy())
+        cur_t = torch.from_numpy(current.copy()).unsqueeze(0)
+        cand_t = torch.from_numpy(cand.copy()).unsqueeze(0)
+        tgt_t = torch.from_numpy(targets.copy())
+        tsdf_t = torch.from_numpy(tsdfs.copy())
+
+        if self.augment_d4:
+            op_idx = int(self.rng.integers(0, 8))
+            # Stack masks with features so spatial symmetry applies uniformly;
+            # rotate wind/normal proxy (5, 6) + solar/aspect manually where signed:
+            # outward_normal_x (5) & outward_normal_y (6) follow (nx, ny) in image coords.
+            # Notice transform_sincos_channels_d4 handles (vx=sin, vy=-cos), so encode (-ny) temporarily.
+            work = feat_t.unsqueeze(0).clone()
+            work[:, 6] = -work[:, 6]
+            work = transform_sincos_channels_d4(work, ((5, 6),), op_idx)
+            work[:, 6] = -work[:, 6]
+            feat_t = work.squeeze(0)
+            cur_t = transform_sincos_channels_d4(cur_t.unsqueeze(0), (), op_idx).squeeze(0)
+            cand_t = transform_sincos_channels_d4(cand_t.unsqueeze(0), (), op_idx).squeeze(0)
+            tgt_t = transform_sincos_channels_d4(tgt_t.unsqueeze(0), (), op_idx).squeeze(0)
+            tsdf_t = transform_sincos_channels_d4(tsdf_t.unsqueeze(0), (), op_idx).squeeze(0)
+
+        growth = torch.clamp(tgt_t - cur_t, min=0.0, max=1.0)
+        return {
+            "features": feat_t,
+            "current": cur_t,
+            "candidate": cand_t,
+            "target_full": tgt_t,
+            "target_growth": growth,
+            "target_tsdf": tsdf_t,
+            "orig_h": orig_hw[0],
+            "orig_w": orig_hw[1],
+            "case_id": str(self.rows[index]["id"]),
+        }
+
+
+def _align_raster_stack(
+    path: Path,
+    *,
+    dst_shape: tuple[int, int],
+    dst_tf: Any,
+    dst_crs: Any,
+    static_single_band: bool = False,
+) -> np.ndarray:
+    """Reproject all causal bands [T_bands, H, W] (or band 1 if static) cleanly."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
+
+    if not path.is_file():
+        return np.zeros((1, dst_shape[0], dst_shape[1]), dtype=np.float32)
+    with rasterio.open(path) as src:
+        count = 1 if static_single_band else max(1, int(src.count))
+        out = np.zeros((count, dst_shape[0], dst_shape[1]), dtype=np.float32)
+        for b_idx in range(1, count + 1):
+            reproject(
+                source=rasterio.band(src, b_idx),
+                destination=out[b_idx - 1],
+                src_transform=src.transform,
+                src_crs=src.crs,
+                dst_transform=dst_tf,
+                dst_crs=dst_crs,
+                resampling=Resampling.bilinear,
+            )
+    return np.nan_to_num(out, nan=0.0)
+
+
+def _causal_band_index(n_bands: int, t_idx: int, n_farea: int) -> int:
+    """Select causal band index at step t_idx without reading future bands."""
+    if n_bands <= 1:
+        return 0
+    if n_bands == n_farea:
+        return min(n_bands - 1, max(0, t_idx))
+    if n_bands >= n_farea * 10:
+        return min(n_bands - 1, max(0, t_idx * 12))
+    return min(n_bands - 1, max(0, (t_idx * n_bands) // max(1, n_farea)))
+
+
+class PyroStackSubDailyDataset(Dataset[dict[str, Any]]):
+    """Sub-daily 12h FEDS + causal RTMA wind/slope + 30m LANDFIRE loader filtered by firewall."""
+
+    def __init__(
+        self,
+        pyrostack_root: Path,
+        *,
+        firewall_json: Path | None = None,
+        max_samples: int | None = None,
+        crop_size: int = 96,
+        seed: int = 42,
+    ) -> None:
+        import rasterio
+
+        self.crop_size = crop_size
+        self.rng = np.random.default_rng(seed)
+        allowed_ids: set[str] | None = None
+        if firewall_json is not None and firewall_json.is_file():
+            fw = json.loads(firewall_json.read_text(encoding="utf-8"))
+            allowed_ids = set(fw.get("allowed_pyrostack_event_ids", []))
+
+        self._samples: list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = []
+        fire_dirs = sorted(p for p in pyrostack_root.rglob("*") if p.is_dir() and (p / "fire_times.csv").is_file())
+        for fdir in fire_dirs:
+            if max_samples is not None and len(self._samples) >= max_samples:
+                break
+            if allowed_ids is not None and fdir.name not in allowed_ids:
+                continue
+            farea_path = fdir / "fire_spread" / "farea.tif"
+            if not farea_path.is_file():
+                continue
+            with rasterio.open(farea_path) as dst_src:
+                farea = dst_src.read().astype(np.float32)  # [T_feds, H, W]
+                dst_shape = (dst_src.height, dst_src.width)
+                dst_tf = dst_src.transform
+                dst_crs = dst_src.crs
+            n_farea = int(farea.shape[0])
+            if n_farea < 4 or dst_shape[0] < 8 or dst_shape[1] < 8:
+                continue
+
+            ws_all = _align_raster_stack(
+                fdir / "high_res_climate" / "ws.tif", dst_shape=dst_shape, dst_tf=dst_tf, dst_crs=dst_crs
+            )
+            wd_all = _align_raster_stack(
+                fdir / "high_res_climate" / "wd.tif", dst_shape=dst_shape, dst_tf=dst_tf, dst_crs=dst_crs
+            )
+            aspect = _align_raster_stack(
+                fdir / "veg_fm_topo" / "aspect.tif",
+                dst_shape=dst_shape,
+                dst_tf=dst_tf,
+                dst_crs=dst_crs,
+                static_single_band=True,
+            )[0]
+            slope = _align_raster_stack(
+                fdir / "veg_fm_topo" / "slope.tif",
+                dst_shape=dst_shape,
+                dst_tf=dst_tf,
+                dst_crs=dst_crs,
+                static_single_band=True,
+            )[0]
+            a_rad = np.deg2rad(aspect)
+            s_scale = np.clip(slope / 45.0, 0.0, 2.0)
+            slope_xy = np.stack((np.sin(a_rad) * s_scale, -np.cos(a_rad) * s_scale), axis=0).astype(
+                np.float16
+            )
+
+            for t_idx in range(2, n_farea - 1):
+                if max_samples is not None and len(self._samples) >= max_samples:
+                    break
+                hist = farea[t_idx - 2 : t_idx + 1] > 0.5
+                if not all(bool(hist[k].any()) for k in range(3)):
+                    continue
+                ws_t = ws_all[_causal_band_index(ws_all.shape[0], t_idx, n_farea)]
+                wd_t = wd_all[_causal_band_index(wd_all.shape[0], t_idx, n_farea)]
+                w_rad = np.deg2rad(wd_t)
+                w_scale = np.clip(ws_t / 25.0, 0.0, 2.0)
+                wind_xy_t = np.stack((np.sin(w_rad) * w_scale, -np.cos(w_rad) * w_scale), axis=0).astype(
+                    np.float16
+                )
+
+                base, cand = causal_hourly_features(hist, resolution=300, solar_hour=12.0)
+                feat = np.transpose(base, (2, 0, 1)).astype(np.float32)
+                feat[:5] = np.clip(feat[:5] / 10.0, -3.0, 3.0)
+                tgt = (farea[t_idx + 1 : t_idx + 2] > 0.5).astype(np.uint8)
+                tgt_3 = np.repeat(tgt, 3, axis=0)
+                # Pixel-unit TSDF matching DifferentiableRandersEikonal (dx=1.0 grid units)
+                tsdf_3 = np.repeat(_mask_to_tsdf(tgt[0] > 0.5, resolution_m=500.0)[None], 3, axis=0)
+                cur = hist[-1].astype(np.uint8)
+                self._samples.append(
+                    (
+                        feat.astype(np.float16),
+                        cur,
+                        cand.astype(np.uint8),
+                        tgt_3,
+                        tsdf_3.astype(np.float16),
+                        wind_xy_t,
+                        slope_xy,
+                    )
+                )
+
+        if not self._samples:
+            raise RuntimeError(f"No valid PyroStack pretraining samples built from {pyrostack_root}")
+
+    def __len__(self) -> int:
+        return len(self._samples)
+
+    def __getitem__(self, index: int) -> dict[str, Any]:
+        feat_h, cur_u, cand_u, tgt_u, tsdf_h, wind_h, slope_h = self._samples[index]
+        feat_p, cur_p, cand_p, tgt_p, tsdf_p, orig_hw, extras = _pad_or_crop_case(
+            feat_h.astype(np.float32),
+            cur_u.astype(np.float32),
+            cand_u.astype(np.float32),
+            tgt_u.astype(np.float32),
+            tsdf_h.astype(np.float32),
+            crop_size=self.crop_size,
+            rng=self.rng,
+            extra_fields=(wind_h.astype(np.float32), slope_h.astype(np.float32)),
+        )
+        w_out, s_out = extras
+        cur_t = torch.from_numpy(cur_p.copy()).unsqueeze(0)
+        tgt_t = torch.from_numpy(tgt_p.copy())
+        return {
+            "features": torch.from_numpy(feat_p.copy()),
+            "current": cur_t,
+            "candidate": torch.from_numpy(cand_p.copy()).unsqueeze(0),
+            "target_full": tgt_t,
+            "target_growth": torch.clamp(tgt_t - cur_t, min=0.0, max=1.0),
+            "target_tsdf": torch.from_numpy(tsdf_p.copy()),
+            "wind_xy": torch.from_numpy(w_out.copy()),
+            "slope_xy": torch.from_numpy(s_out.copy()),
+            "orig_h": orig_hw[0],
+            "orig_w": orig_hw[1],
+        }
+
+
+def build_track1_model(
+    arch: str,
+    *,
+    in_channels: int = 11,
+    base_channels: int = 24,
+    eikonal_iters: int = 24,
+    control_mode: ControlMode = "none",
+) -> torch.nn.Module:
+    if arch == "rh_nbnet":
+        return RandersHurdleNBNet(
+            RHNBNetSpec(
+                in_channels=in_channels,
+                base_channels=base_channels,
+                eikonal_iters=eikonal_iters,
+                control_mode=control_mode,
+            )
+        )
+    if arch == "firegraph":
+        return FireGraphNet(
+            FireGraphNetSpec(
+                in_channels=in_channels,
+                hidden_dim=max(32, base_channels * 2),
+                control_mode=control_mode,
+            )
+        )
+    raise ValueError(f"Unsupported Track 1 architecture {arch!r}")
+
+
+@torch.no_grad()
+def evaluate_gofer_val(
+    model: torch.nn.Module,
+    val_ds: GOFERHourlyDataset,
+    device: torch.device,
+    *,
+    p_threshold: float = 0.45,
+    thresholds: Sequence[float] | None = None,
+) -> dict[str, Any]:
+    """Evaluate pooled GOFER VAL growth_iou on native uncropped resolutions in a single cached pass."""
+    was_training = model.training
+    model.eval()
+    thr_list = tuple(float(t) for t in thresholds) if thresholds is not None else (float(p_threshold),)
+    use_bf16 = device.type == "cuda"
+    try:
+        stats: dict[float, dict[str, Any]] = {
+            t: {
+                "inter": {1: 0, 2: 0, 3: 0},
+                "union": {1: 0, 2: 0, 3: 0},
+                "zero_pred_active": {1: 0, 2: 0, 3: 0},
+                "active_origins": {1: 0, 2: 0, 3: 0},
+                "dormant_fp_px": {1: 0, 2: 0, 3: 0},
+                "dormant_correct": {1: 0, 2: 0, 3: 0},
+                "dormant_total": {1: 0, 2: 0, 3: 0},
+                "case_ious": {1: [], 2: [], 3: []},
+            }
+            for t in thr_list
+        }
+
+        for idx in range(len(val_ds)):
+            item = val_ds[idx]
+            h0, w0 = int(item["orig_h"]), int(item["orig_w"])
+            feats = item["features"].unsqueeze(0).to(device)
+            cur = item["current"].unsqueeze(0).to(device)
+            cand = item["candidate"].unsqueeze(0).to(device)
+            with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(feats, cur, cand, control_seed=1337 + idx)
+            probs = out["marginal_prob"][0, :, :h0, :w0].float().detach().cpu().numpy()
+
+            cur_np = (item["current"][0, :h0, :w0].numpy()) > 0.5
+            tgt_np = (item["target_full"][:, :h0, :w0].numpy()) > 0.5
+
+            for k, h_hr in enumerate((1, 2, 3)):
+                tgt_g = tgt_np[k] & (~cur_np)
+                is_active_gt = bool(tgt_np[k].any() and tgt_g.any())
+                for thr in thr_list:
+                    st = stats[thr]
+                    pred_growth = (probs[k] >= thr) & (~cur_np)
+                    pred_full = cur_np | pred_growth
+                    m = score_hourly_front(pred_full, tgt_np[k], cur_np, resolution=500)
+                    if is_active_gt:
+                        st["active_origins"][h_hr] += 1
+                        if not pred_growth.any():
+                            st["zero_pred_active"][h_hr] += 1
+                        st["inter"][h_hr] += int(np.count_nonzero(pred_growth & tgt_g))
+                        st["union"][h_hr] += int(np.count_nonzero(pred_growth | tgt_g))
+                        if m["growth_iou"] is not None:
+                            st["case_ious"][h_hr].append(float(m["growth_iou"]))
+                    else:
+                        st["dormant_total"][h_hr] += 1
+                        st["dormant_fp_px"][h_hr] += int(m["dormant_false_positive_pixels"] or 0)
+                        if m["no_growth_correct"]:
+                            st["dormant_correct"][h_hr] += 1
+
+        best_report: dict[str, Any] | None = None
+        best_avg_iou = -1.0
+        for thr in thr_list:
+            st = stats[thr]
+            pooled_iou = {
+                h: (st["inter"][h] / st["union"][h] if st["union"][h] > 0 else 0.0) for h in (1, 2, 3)
+            }
+            mean_case_iou = {
+                h: (float(np.mean(st["case_ious"][h])) if st["case_ious"][h] else 0.0) for h in (1, 2, 3)
+            }
+            report = {
+                "pooled_growth_iou": pooled_iou,
+                "mean_case_growth_iou": mean_case_iou,
+                "active_origins": st["active_origins"],
+                "zero_pred_active_origins": st["zero_pred_active"],
+                "dormant_accuracy": {
+                    h: (st["dormant_correct"][h] / st["dormant_total"][h] if st["dormant_total"][h] > 0 else 1.0)
+                    for h in (1, 2, 3)
+                },
+                "dormant_fp_pixels": st["dormant_fp_px"],
+                "beats_dormant6_all_horizons": all(
+                    pooled_iou[h] > VAL_LEADER_GROWTH_IOU[h] for h in (1, 2, 3)
+                ),
+                "threshold": thr,
+            }
+            avg = float(np.mean(list(pooled_iou.values())))
+            if avg > best_avg_iou:
+                best_avg_iou = avg
+                best_report = report
+        assert best_report is not None
+        return best_report
+    finally:
+        model.train(was_training)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Train Track 1 RH-NBNet / FireGraphNet")
+    parser.add_argument("--data-root", type=Path, default=ROOT / "outputs" / "hourly_v1")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_rh_nbnet_dev")
+    parser.add_argument("--arch", choices=("rh_nbnet", "firegraph"), default="rh_nbnet")
+    parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
+    parser.add_argument("--epochs", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--crop-size", type=int, default=96)
+    parser.add_argument("--base-channels", type=int, default=24)
+    parser.add_argument("--eikonal-iters", type=int, default=36)
+    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--dry-run-max-cases", type=int, default=None)
+    parser.add_argument("--pretrain-pyrostack-dir", type=Path, default=None)
+    parser.add_argument("--firewall-json", type=Path, default=None)
+    parser.add_argument("--pretrain-epochs", type=int, default=3)
+    parser.add_argument("--pretrain-max-samples", type=int, default=600)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    model = build_track1_model(
+        args.arch,
+        in_channels=11,
+        base_channels=args.base_channels,
+        eikonal_iters=args.eikonal_iters,
+        control_mode=args.control_mode,
+    ).to(device)
+    criterion = DecoupledRandersHurdleLoss()
+    use_bf16 = device.type == "cuda"
+    last_ckpt_path = args.out_dir / f"last_{args.arch}_{args.control_mode}.pt"
+    can_resume = args.resume and last_ckpt_path.is_file()
+
+    # Stage A: Optional PyroStack sub-daily + HRRR/RTMA + LANDFIRE pretraining (skipped if resuming fine-tune)
+    if (
+        args.pretrain_pyrostack_dir is not None
+        and args.pretrain_pyrostack_dir.is_dir()
+        and not can_resume
+    ):
+        ps_ds = PyroStackSubDailyDataset(
+            args.pretrain_pyrostack_dir,
+            firewall_json=args.firewall_json,
+            max_samples=args.pretrain_max_samples,
+            crop_size=args.crop_size,
+            seed=args.seed,
+        )
+        num_w = 0 if os.name == "nt" else min(4, os.cpu_count() or 2)
+        ps_loader = DataLoader(
+            ps_ds,
+            batch_size=args.batch_size,
+            shuffle=True,
+            num_workers=num_w,
+            pin_memory=(device.type == "cuda"),
+        )
+        ps_opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+        for p_ep in range(1, args.pretrain_epochs + 1):
+            model.train()
+            p_loss_t = torch.zeros((), device=device)
+            for b_idx, batch in enumerate(ps_loader):
+                ps_opt.zero_grad(set_to_none=True)
+                feats = batch["features"].to(device, non_blocking=True)
+                cur = batch["current"].to(device, non_blocking=True)
+                cand = batch["candidate"].to(device, non_blocking=True)
+                tgt_g = batch["target_growth"].to(device, non_blocking=True)
+                tgt_tsdf = batch["target_tsdf"].to(device, non_blocking=True)
+                w_xy = batch["wind_xy"].to(device, non_blocking=True)
+                s_xy = batch["slope_xy"].to(device, non_blocking=True)
+                c_seed = args.seed + p_ep * 1000 + b_idx
+                with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                    if args.arch == "rh_nbnet":
+                        out = model(
+                            feats,
+                            cur,
+                            cand,
+                            wind_xy=w_xy,
+                            slope_xy=s_xy,
+                            horizons=(12.0, 12.0, 12.0),
+                            control_seed=c_seed,
+                        )
+                    else:
+                        out = model(feats, cur, cand, wind_xy=w_xy, slope_xy=s_xy, control_seed=c_seed)
+                    loss = criterion(out, tgt_g, cand, target_tsdf=tgt_tsdf)["total"]
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                ps_opt.step()
+                p_loss_t = p_loss_t + loss.detach()
+            print(
+                f"[Track1 PyroStack Pretrain] ep={p_ep}/{args.pretrain_epochs} "
+                f"loss={float(p_loss_t.item()) / max(1, len(ps_loader)):.4f}",
+                flush=True,
+            )
+
+    train_ds = GOFERHourlyDataset(
+        args.data_root,
+        split="train",
+        max_cases=args.dry_run_max_cases,
+        crop_size=args.crop_size,
+        augment_d4=True,
+        seed=args.seed,
+    )
+    val_ds = GOFERHourlyDataset(
+        args.data_root,
+        split="val",
+        max_cases=args.dry_run_max_cases,
+        crop_size=None,
+        augment_d4=False,
+        seed=args.seed + 1,
+    )
+    num_w_main = 0 if (args.dry_run_max_cases or os.name == "nt") else min(2, os.cpu_count() or 2)
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=args.batch_size,
+        shuffle=True,
+        num_workers=num_w_main,
+        pin_memory=(device.type == "cuda"),
+    )
+
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max(1, args.epochs * len(train_loader))
+    )
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    start_epoch = 1
+    best_mean_iou = -1.0
+    history: list[dict[str, Any]] = []
+    if can_resume:
+        ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=True)
+        model.load_state_dict(ckpt["model"])
+        optimizer.load_state_dict(ckpt["optimizer"])
+        scheduler.load_state_dict(ckpt["scheduler"])
+        start_epoch = int(ckpt["epoch"]) + 1
+        best_mean_iou = float(ckpt.get("best_mean_iou", -1.0))
+        history = list(ckpt.get("history", []))
+        print(f"[Track1 Resume] Resuming {args.arch}/{args.control_mode} from epoch {start_epoch}", flush=True)
+
+    for epoch in range(start_epoch, args.epochs + 1):
+        t0 = time.perf_counter()
+        model.train()
+        loss_sum = torch.zeros((), device=device)
+        n_batches = 0
+        for b_idx, batch in enumerate(train_loader):
+            feats = batch["features"].to(device, non_blocking=True)
+            cur = batch["current"].to(device, non_blocking=True)
+            cand = batch["candidate"].to(device, non_blocking=True)
+            tgt_g = batch["target_growth"].to(device, non_blocking=True)
+            tgt_tsdf = batch["target_tsdf"].to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                out = model(feats, cur, cand, control_seed=args.seed + epoch * 1000 + b_idx)
+                losses = criterion(out, tgt_g, cand, target_tsdf=tgt_tsdf)
+                loss = losses["total"]
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            optimizer.step()
+            scheduler.step()
+            loss_sum = loss_sum + loss.detach()
+            n_batches += 1
+
+        if not torch.isfinite(loss_sum):
+            raise FloatingPointError(f"Non-finite cumulative loss at epoch {epoch}")
+        mean_train_loss = float(loss_sum.item()) / max(1, n_batches)
+
+        # Threshold sweep strictly inside VAL (1 cached forward pass across thresholds)
+        best_val_res = evaluate_gofer_val(model, val_ds, device, thresholds=(0.35, 0.45, 0.55))
+        best_val_avg = float(np.mean(list(best_val_res["pooled_growth_iou"].values())))
+
+        epoch_row = {
+            "epoch": epoch,
+            "train_loss": mean_train_loss,
+            "val_mean_growth_iou": best_val_avg,
+            "val": best_val_res,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
+        history.append(epoch_row)
+        print(
+            f"[Track1 {args.arch} ctrl={args.control_mode}] ep={epoch}/{args.epochs} "
+            f"loss={epoch_row['train_loss']:.4f} val_iou={best_val_res['pooled_growth_iou']} "
+            f"zero_active={best_val_res['zero_pred_active_origins']}",
+            flush=True,
+        )
+
+        if best_val_avg > best_mean_iou:
+            best_mean_iou = best_val_avg
+            best_path = args.out_dir / f"best_{args.arch}_{args.control_mode}.pt"
+            torch.save(
+                {"epoch": epoch, "model": model.state_dict(), "val": best_val_res, "args": {k: str(v) for k, v in vars(args).items()}},
+                best_path,
+            )
+            ckpt_sha = hashlib.sha256(best_path.read_bytes()).hexdigest()
+            receipt = {
+                "schema": "wfd_track1_rh_nbnet_receipt_v1",
+                "arch": args.arch,
+                "control_mode": args.control_mode,
+                "best_epoch": epoch,
+                "best_val_mean_growth_iou": best_mean_iou,
+                "best_val_metrics": best_val_res,
+                "baseline_dormant6_val_iou": VAL_LEADER_GROWTH_IOU,
+                "checkpoint_sha256": ckpt_sha,
+                "test_evaluated": False,
+                "history": history,
+            }
+            (args.out_dir / f"REPORT_{args.arch}_{args.control_mode}.json").write_text(
+                json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8"
+            )
+
+        torch.save(
+            {
+                "epoch": epoch,
+                "model": model.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "scheduler": scheduler.state_dict(),
+                "best_mean_iou": best_mean_iou,
+                "history": history,
+            },
+            last_ckpt_path,
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

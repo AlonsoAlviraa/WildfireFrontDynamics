@@ -1,0 +1,149 @@
+{
+  "schema": "wfd_colab_datasets_registry_v1",
+  "verified_utc": "2026-12-06",
+  "license_policy": {
+    "default_allow_non_commercial": false,
+    "isolated_nc_subdir": "research_nc_only"
+  },
+  "sealed_splits": {
+    "gofer_val_fires_2021": ["Antelope", "Beckwourth Complex", "Caldor", "Dixie", "Tamarack"],
+    "gofer_test_fires_2021": ["KNP Complex", "McCash", "McFarland", "Monument", "River Complex", "Windy"],
+    "pt_firesprd_test_year": 2024,
+    "wsts_fold0_forbidden_test_year": 2021
+  },
+  "datasets": [
+    {
+      "id": "pyrostack",
+      "title": "PyroStack: Multi-Band Spatio-Temporal Sub-Daily US Wildfires (2012-2024)",
+      "paper": "https://arxiv.org/abs/2609.36315",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 20434804,
+      "doi": "10.5281/zenodo.20434804",
+      "repo": "https://github.com/aryarksub/PyroStack",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "approx_size_gb": 29.49,
+      "tracks": ["track1_pretrain", "track2_pretrain"],
+      "firewall_rules": ["exclude_gofer_2021_test_events", "exclude_active_wsts_fold_val_test_years"]
+    },
+    {
+      "id": "wsts_v2_external",
+      "title": "WSTS+ (saadlahrichi/WSTS_v2) External Years (2012-2017, 2022-2023)",
+      "paper": "https://arxiv.org/abs/2502.12003",
+      "source_type": "huggingface_remotezip_selective",
+      "hf_dataset_id": "saadlahrichi/WSTS_v2",
+      "archive_filename": "WSTS_v2.zip",
+      "license": "MIT",
+      "commercial_allowed": true,
+      "full_archive_size_gb": 156.21,
+      "disk_policy": "NEVER download full 156.21 GB zip; use selective HTTP-range year extraction only",
+      "allowed_external_years": [2012, 2013, 2014, 2015, 2016, 2017, 2022, 2023],
+      "tracks": ["track2_pretrain"]
+    },
+    {
+      "id": "wsts_kaggle_fold0",
+      "title": "Audited WSTS Fold-0 Train/Val HDF5 Cache (2018-2020 only)",
+      "source_type": "kaggle_private",
+      "kaggle_slugs_priority": [
+        "alonsoalviraaaa/wfd-wsts-fold0-trainval-hdf5-v1",
+        "alonsoalvira/wfd-wsts-fold0-trainval-hdf5-v1"
+      ],
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "tracks": ["track2_fold0_val"]
+    },
+    {
+      "id": "wsts_kaggle_allfold",
+      "title": "Audited WSTS 12-Fold HDF5 Cache (Locked behind RECIPE_FROZEN=True)",
+      "source_type": "kaggle_private",
+      "kaggle_slugs_priority": [
+        "grokalonso/wfd-wsts-allfold-hdf5-v1",
+        "alonsoalvira/wfd-wsts-allfold-hdf5-v1",
+        "alonsoalviraaaa/wfd-wsts-allfold-hdf5-v1"
+      ],
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "tracks": ["track2_12fold_test"],
+      "requires_recipe_frozen": true
+    },
+    {
+      "id": "zafm_europe_10m",
+      "title": "ZAFM Europe v1.0 10m Southern Mediterranean Fuel Map",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 18788338,
+      "doi": "10.5281/zenodo.18788338",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "priority_files": ["ESP_4326_ZAFM.tif", "PRT_4326_ZAFM.tif", "WCM_to_FirEUrisk_correspondence.csv"],
+      "approx_size_gb": 1.0,
+      "tracks": ["track1_iberia_physics"]
+    },
+    {
+      "id": "portugal_weekly_lfmc",
+      "title": "Portugal Weekly Live Fuel Moisture Content (500m, 2018-2024)",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 14983462,
+      "doi": "10.5281/zenodo.14983462",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "approx_size_gb": 0.52,
+      "tracks": ["track1_iberia_physics"]
+    },
+    {
+      "id": "pt_firesprd_v2",
+      "title": "Portuguese Large Wildfire Spread Database (PT-FireSprd v2.0)",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 16279793,
+      "doi": "10.5281/zenodo.16279793",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "approx_size_gb": 0.23,
+      "sealed_years": [2024],
+      "tracks": ["track1_iberia"]
+    },
+    {
+      "id": "gofer_hourly",
+      "title": "GOES-Observed Fire Event Representation (GOFER 28 CA fires)",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 14642378,
+      "doi": "10.5281/zenodo.14642378",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "approx_size_gb": 0.07,
+      "tracks": ["track1_gofer"]
+    },
+    {
+      "id": "nirops_western_us",
+      "title": "NIROPS Western US Airborne Thermal IR Fire Perimeters (2020-2024)",
+      "source_type": "mendeley_dataset",
+      "mendeley_id": "95rj5d379g",
+      "mendeley_version": 2,
+      "doi": "10.17632/95rj5d379g.2",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "tracks": ["track1_zeroshot_ir_eval"]
+    },
+    {
+      "id": "feds_conus_2012_2025",
+      "title": "FEDS CONUS Archive 2012-2025 (12h VIIRS firelines/perimeters)",
+      "source_type": "zenodo_record",
+      "zenodo_record_id": 22921773,
+      "doi": "10.5281/zenodo.22921773",
+      "license": "CC-BY-4.0",
+      "commercial_allowed": true,
+      "approx_size_gb": 14.71,
+      "tracks": ["track1_optional_extend"]
+    },
+    {
+      "id": "dailywildfire_can_nc",
+      "title": "DailyWildfireCAN (2,440 Canadian Fires, 90m, Research NC-SA Only)",
+      "paper": "https://arxiv.org/abs/2611.14207",
+      "source_type": "huggingface_dataset",
+      "hf_dataset_id": "DailyWildfireCAN/DailyWildfireCAN",
+      "license": "CC-BY-NC-SA-4.0",
+      "commercial_allowed": false,
+      "isolated_dir": "research_nc_only/dailywildfire_can",
+      "tracks": ["research_nc_only"]
+    }
+  ]
+}

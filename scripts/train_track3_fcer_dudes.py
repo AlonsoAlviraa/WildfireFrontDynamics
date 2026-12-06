@@ -1,0 +1,286 @@
+"""Train & evaluate Track 3 boundary-aware FCER + DUDES single-pass uncertainty distillation."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from wildfire_front.ml.fcer_dudes import (
+    DUDESDistillationLoss,
+    DUDESStudentWrapper,
+    compute_asd_and_fcer_mask,
+    ensemble_predictive_uncertainty,
+    evaluate_fcer_metrics,
+    fit_event_grouped_temperature_and_contract,
+)
+
+
+def _split_events_disjoint(
+    event_ids: Sequence[str],
+) -> tuple[list[int], list[int], list[str], list[str]]:
+    """Split samples cleanly by unique event IDs (~60% train / ~40% holdout eval, zero leakage)."""
+    unique_ev = sorted({str(e) for e in event_ids})
+    if len(unique_ev) < 2:
+        raise ValueError(f"Track 3 FCER/DUDES requires >= 2 unique events for disjoint holdout, got {unique_ev}")
+    n_train = max(1, min(len(unique_ev) - 1, int(round(0.6 * len(unique_ev)))))
+    train_ev = unique_ev[:n_train]
+    eval_ev = unique_ev[n_train:]
+    train_set = set(train_ev)
+    eval_set = set(eval_ev)
+    assert train_set.isdisjoint(eval_set)
+    train_idx = [i for i, e in enumerate(event_ids) if str(e) in train_set]
+    eval_idx = [i for i, e in enumerate(event_ids) if str(e) in eval_set]
+    if not train_idx or not eval_idx:
+        raise RuntimeError("Empty train or eval index after event-grouped split")
+    return train_idx, eval_idx, train_ev, eval_ev
+
+
+def load_ensemble_from_val_npzs(npz_paths: Sequence[Path]) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[str]]:
+    """Align & stack M exported Track 2 VAL `.npz` predictions -> (features, member_logits, targets, event_ids)."""
+    if len(npz_paths) < 2:
+        raise ValueError("Require >= 2 Track 2 VAL export NPZs to construct a deep ensemble")
+    loaded = [np.load(p, allow_pickle=False) for p in npz_paths]
+    ref_events = [str(e) for e in loaded[0]["event_ids"]]
+    n_ref = len(ref_events)
+    for idx, arr in enumerate(loaded[1:], start=1):
+        ev = [str(e) for e in arr["event_ids"]]
+        if len(ev) != n_ref or ev != ref_events:
+            raise ValueError(f"Event alignment mismatch in {npz_paths[idx]} vs {npz_paths[0]}")
+    features = np.asarray(loaded[0]["features"], dtype=np.float32)
+    targets = np.asarray(loaded[0]["targets"], dtype=bool)
+    member_logits = np.stack([np.asarray(arr["logits"], dtype=np.float32) for arr in loaded], axis=0)
+    return features, member_logits, targets, ref_events
+
+
+class _CompactStudentBackbone(nn.Module):
+    def __init__(self, in_ch: int = 12, width: int = 24) -> None:
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_ch, width, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(min(8, width), width),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(width, width, kernel_size=3, padding=1, bias=False),
+            nn.GroupNorm(min(8, width), width),
+            nn.SiLU(inplace=True),
+            nn.Conv2d(width, 1, kernel_size=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+def run_dudes_calibration(
+    features: np.ndarray,
+    member_logits: np.ndarray,
+    targets: np.ndarray,
+    event_ids: Sequence[str],
+    out_dir: Path,
+    *,
+    epochs: int = 10,
+    lr: float = 1e-3,
+    batch_size: int = 4,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Distill M-member ensemble [M, N, H, W] on TRAIN events -> calibrate/evaluate on disjoint HOLDOUT events."""
+    torch.manual_seed(seed)
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    feat_np = np.asarray(features, dtype=np.float32)
+    ens_np = np.asarray(member_logits, dtype=np.float32)  # [M, N, H, W]
+    y_bin = np.asarray(targets, dtype=bool)
+
+    train_idx, eval_idx, train_events, eval_events = _split_events_disjoint(event_ids)
+    eval_event_ids = [str(event_ids[i]) for i in eval_idx]
+
+    # Compute teacher targets per-sample on CPU/GPU cleanly to avoid full-dataset OOM
+    teacher_mean_all: list[np.ndarray] = []
+    teacher_uq_all: list[np.ndarray] = []
+    fcer_masks_all: list[np.ndarray] = []
+    with torch.no_grad():
+        for i in range(y_bin.shape[0]):
+            m_i = torch.from_numpy(ens_np[:, i : i + 1]).unsqueeze(2).to(device)  # [M, 1, 1, H, W]
+            p_i, uq_i = ensemble_predictive_uncertainty(m_i)
+            p_np = p_i[0, 0].detach().cpu().numpy()
+            teacher_mean_all.append(p_np.astype(np.float32))
+            teacher_uq_all.append(uq_i[0, 0].detach().cpu().numpy().astype(np.float32))
+            fcer_masks_all.append(compute_asd_and_fcer_mask(p_np >= 0.5, y_bin[i])[1].astype(np.float32))
+
+    teacher_mean_arr = np.stack(teacher_mean_all, axis=0)
+    teacher_uq_arr = np.stack(teacher_uq_all, axis=0)
+    fcer_arr = np.stack(fcer_masks_all, axis=0)
+
+    teacher_eval_fcer = evaluate_fcer_metrics(
+        teacher_mean_arr[eval_idx], teacher_uq_arr[eval_idx], y_bin[eval_idx]
+    )
+
+    train_ds = TensorDataset(
+        torch.from_numpy(feat_np[train_idx]),
+        torch.from_numpy(teacher_mean_arr[train_idx]).unsqueeze(1),
+        torch.from_numpy(teacher_uq_arr[train_idx]).unsqueeze(1),
+        torch.from_numpy(fcer_arr[train_idx]).unsqueeze(1),
+    )
+    eval_ds = TensorDataset(torch.from_numpy(feat_np[eval_idx]))
+    train_loader = DataLoader(train_ds, batch_size=max(1, batch_size), shuffle=True)
+    eval_loader = DataLoader(eval_ds, batch_size=max(1, batch_size * 2), shuffle=False)
+
+    student = DUDESStudentWrapper(_CompactStudentBackbone(in_ch=feat_np.shape[1])).to(device)
+    criterion = DUDESDistillationLoss()
+    opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-2)
+
+    student.train()
+    last_loss = 0.0
+    for _ in range(epochs):
+        ep_loss = 0.0
+        n_b = 0
+        for xb, tm_b, tuq_b, fcer_b in train_loader:
+            xb = xb.to(device)
+            tm_b = tm_b.to(device)
+            tuq_b = tuq_b.to(device)
+            fcer_b = fcer_b.to(device)
+            opt.zero_grad(set_to_none=True)
+            s_logits, s_uq = student(xb)
+            losses = criterion(s_logits, s_uq, tm_b, tuq_b, fcer_region=fcer_b)
+            losses["total"].backward()
+            opt.step()
+            ep_loss += float(losses["total"].item())
+            n_b += 1
+        last_loss = ep_loss / max(1, n_b)
+
+    student.eval()
+    eval_logits_l: list[np.ndarray] = []
+    eval_uq_l: list[np.ndarray] = []
+    with torch.no_grad():
+        for (xb,) in eval_loader:
+            s_logits, s_uq = student(xb.to(device))
+            eval_logits_l.append(s_logits[:, 0].detach().cpu().numpy())
+            eval_uq_l.append(s_uq[:, 0].detach().cpu().numpy())
+
+    eval_logits_np = np.concatenate(eval_logits_l, axis=0)
+    eval_probs_np = 1.0 / (1.0 + np.exp(-np.clip(eval_logits_np, -40.0, 40.0)))
+    eval_uq_np = np.concatenate(eval_uq_l, axis=0)
+    eval_targets = y_bin[eval_idx]
+
+    student_fcer_raw = evaluate_fcer_metrics(eval_probs_np, eval_uq_np, eval_targets)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / "dudes_student.pt"
+    val_blob = out_dir / "val_logits_targets.npz"
+    np.savez_compressed(
+        val_blob,
+        logits=eval_logits_np,
+        targets=eval_targets.astype(np.uint8),
+        student_uq=eval_uq_np,
+    )
+    torch.save({"student": student.state_dict()}, ckpt_path)
+    ckpt_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+
+    cal_bundle = fit_event_grouped_temperature_and_contract(
+        eval_logits_np,
+        eval_targets,
+        eval_event_ids,
+        binding={
+            "product_id": "dudes_single_pass_v1",
+            "protocol_id": "fcer_1x_asd_grouped_holdout_val_v1",
+            "model_sha256": ckpt_sha,
+        },
+        val_paths=[val_blob],
+        student_uq=eval_uq_np,
+    )
+    # Write separate byte-bound cache contract container referencing `val_logits_targets.npz`
+    np.savez_compressed(
+        out_dir / "cal_cache_contract.npz",
+        logits=eval_logits_np,
+        targets=eval_targets.astype(np.uint8),
+        student_uq=eval_uq_np,
+        fit_contract_json=np.array(json.dumps(cal_bundle["fit_contract"])),
+    )
+
+    fcer_m = cal_bundle["fcer_metrics"]
+    min_conf = float(fcer_m["min_calibrated_confidence"])
+    report: dict[str, Any] = {
+        "schema": "wfd_track3_fcer_dudes_report_v1",
+        "split_disjoint": True,
+        "train_events": train_events,
+        "eval_events": eval_events,
+        "distill_loss": last_loss,
+        "teacher_ensemble_fcer": teacher_eval_fcer,
+        "student_raw_fcer": student_fcer_raw,
+        "student_calibrated": cal_bundle,
+        "teacher_vs_student_brier_delta": float(teacher_eval_fcer["fcer_brier"]) - float(fcer_m["fcer_brier"]),
+        # True abstention test: legacy uncertainty_calibration_v1 had min_conf=0.6990 > abstain_below=0.45
+        "breaks_legacy_0699_floor": bool(min_conf < 0.45),
+    }
+    (out_dir / "TRACK3_FCER_DUDES_REPORT.json").write_text(
+        json.dumps(report, indent=2) + "\n", encoding="utf-8"
+    )
+    return report
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Train & calibrate Track 3 FCER + DUDES")
+    parser.add_argument("--ensemble-npz", type=Path, default=None)
+    parser.add_argument("--from-val-npzs", nargs="*", type=Path, default=())
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track3_fcer_dudes")
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--synthetic-smoke", action="store_true")
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.from_val_npzs and len(args.from_val_npzs) >= 2:
+        features, member_logits, targets, events = load_ensemble_from_val_npzs(args.from_val_npzs)
+    elif args.ensemble_npz is not None and not args.synthetic_smoke:
+        arr = np.load(args.ensemble_npz, allow_pickle=False)
+        features = arr["features"]
+        member_logits = arr["member_logits"]
+        targets = arr["targets"]
+        events = [str(e) for e in arr["event_ids"]]
+    elif args.synthetic_smoke:
+        rng = np.random.default_rng(args.seed)
+        n, h, w = 10, 64, 64
+        yy, xx = np.mgrid[:h, :w]
+        features = rng.normal(0.0, 1.0, size=(n, 12, h, w)).astype(np.float32)
+        member_logits = np.zeros((3, n, h, w), dtype=np.float32)
+        targets = np.zeros((n, h, w), dtype=bool)
+        events = []
+        for i in range(n):
+            r = np.sqrt((xx - 32) ** 2 + (yy - 32) ** 2)
+            base_z = (10.0 - r) * 0.45
+            features[i, 0] = base_z
+            for m_idx in range(3):
+                member_logits[m_idx, i] = base_z + rng.normal(0.0, 0.35, size=(h, w))
+            targets[i] = (r + rng.normal(0.0, 0.5, size=(h, w))) <= 10.0
+            events.append(f"ev_{i % 5}")
+    else:
+        raise ValueError("Pass --ensemble-npz, 2+ --from-val-npzs, or --synthetic-smoke")
+
+    report = run_dudes_calibration(
+        features,
+        member_logits,
+        targets,
+        events,
+        args.out_dir,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        seed=args.seed,
+    )
+    print(json.dumps(report, indent=2), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

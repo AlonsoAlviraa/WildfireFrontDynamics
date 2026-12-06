@@ -108,6 +108,10 @@ ignore = [
 "scripts/build_real_if_frame_manifest.py" = ["E402"]
 "scripts/audit_real_data_speeds.py" = ["E402"]
 "scripts/build_ext_if_pack.py" = ["E402"]  # sys.path + load sibling AND builder
+"scripts/stage_pyrostack_and_eu_datasets.py" = ["E402"]
+"scripts/train_track1_rh_nbnet.py" = ["E402"]
+"scripts/train_track2_wsts_utae_ar.py" = ["E402"]
+"scripts/train_track3_fcer_dudes.py" = ["E402"]
 
 [tool.ruff.format]
 quote-style = "double"
