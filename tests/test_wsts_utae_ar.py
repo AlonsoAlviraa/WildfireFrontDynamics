@@ -14,8 +14,10 @@ from torch.utils.data import DataLoader, Dataset, SequentialSampler
 from scripts.train_track2_wsts_utae_ar import (
     _resolve_year_dir,
     compute_fold_stats,
+    compute_fold_stats_and_pos_weight,
     evaluate_tiled128,
     expand_wsts_23_to_43,
+    export_val_logits_npz,
 )
 from wildfire_front.ml.evaluation_mode import preserve_training_mode
 from wildfire_front.ml.wsts_utae_ar_physics import (
@@ -123,3 +125,63 @@ def test_resolve_year_dir_empty_stats_error_and_frozen_test_eval(tmp_path: Path)
     assert cal["temperature"] == 1.75
     assert cal["threshold"] == 0.42
     assert json.dumps(rep)  # JSON serializable
+
+
+def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> None:
+    y2018 = tmp_path / "ro_input" / "2018"
+    y2018.mkdir(parents=True)
+    with h5py.File(y2018 / "fire_002.hdf5", "w") as f:
+        arr = np.zeros((6, 23, 73, 91), dtype=np.float32)
+        arr[:, -1, 10:20, 15:25] = 1.0
+        f.create_dataset("data", data=arr)
+
+    cache_root = tmp_path / "writable_cache"
+    means, stds, pos_w = compute_fold_stats_and_pos_weight(
+        tmp_path / "ro_input", [2018], cache_dir=cache_root
+    )
+    assert (cache_root / ".wsts_fold_stats_2018.json").is_file()
+    assert not (tmp_path / "ro_input" / ".wsts_fold_stats_2018.json").exists()
+    assert means.shape == (23,) and stds.shape == (23,) and pos_w >= 1.0
+
+    class _OddDS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            x = torch.zeros(5, 43, 73, 91)
+            y = torch.zeros(73, 91)
+            x[:, 39, 10:25, 15:30] = 1.0
+            y[10:26, 15:31] = 1.0
+            return x, y
+
+    model = PhysicsGatedUTAEAR(
+        WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False, control_mode="none")
+    )
+    loader = DataLoader(_OddDS(), batch_size=1, sampler=SequentialSampler(_OddDS()))
+    rep = evaluate_tiled128(
+        model,
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        tile_size=64,
+        tta_views=1,
+        tile_batch_size=2,
+    )
+    assert np.isfinite(float(rep["micro_average_precision"]))
+    out_npz = tmp_path / "odd_export.npz"
+    export_val_logits_npz(
+        model,
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        out_npz=out_npz,
+        export_size=64,
+        tile_size=64,
+        tta_views=2,
+        tile_batch_size=2,
+    )
+    with np.load(out_npz, allow_pickle=False) as loaded:
+        assert loaded["features"].shape == (2, 12, 64, 64)
+        assert loaded["logits"].shape == (2, 64, 64)
+        assert loaded["targets"].shape == (2, 64, 64)
+        assert np.all(np.isfinite(loaded["logits"]))

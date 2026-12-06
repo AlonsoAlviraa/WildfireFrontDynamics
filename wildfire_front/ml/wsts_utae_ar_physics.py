@@ -125,7 +125,7 @@ class RelativeLTAE2d(nn.Module):
         )
 
         logits = (k * q.unsqueeze(1)).sum(dim=3) / math.sqrt(float(self.head_dim))  # [B, T, Heads, H, W]
-        attn = torch.softmax(logits, dim=1).permute(0, 2, 1, 3, 4)  # [B, Heads, T, H, W]
+        attn = torch.softmax(logits.float(), dim=1).to(dtype=logits.dtype).permute(0, 2, 1, 3, 4)  # [B, Heads, T, H, W]
         fused = (attn.unsqueeze(3) * v.permute(0, 2, 1, 3, 4, 5)).sum(dim=2).reshape(
             batch, channels, height, width
         )
@@ -273,9 +273,9 @@ class PhysicsGatedUTAEAR(nn.Module):
         batch, time, channels, h_s, w_s = feat_seq.shape
         attn_mean = attn.mean(dim=1)  # [B, T, Hb, Wb]
         attn_up = functional.interpolate(
-            attn_mean, size=(h_s, w_s), mode="bilinear", align_corners=False
+            attn_mean.float(), size=(h_s, w_s), mode="bilinear", align_corners=False
         )
-        weights = torch.softmax(torch.log(attn_up.clamp_min(1e-6)), dim=1).unsqueeze(2)
+        weights = torch.softmax(torch.log(attn_up.clamp_min(1e-6)), dim=1).to(dtype=feat_seq.dtype).unsqueeze(2)
         return (weights * feat_seq).sum(dim=1)
 
     def _encode_single(
@@ -390,17 +390,20 @@ def wsts_focal_dice_tsdf_loss(
     tsdf_pred: torch.Tensor | None = None,
     tsdf_target: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Combined Focal (gamma=2) + Soft-Dice + optional Truncated-SDF boundary loss."""
-    focal = alpha_balanced_focal_loss(
-        logits,
-        targets,
-        positive_class_weight=positive_class_weight,
-        gamma=2.0,
-    )
-    dice = soft_dice_loss(logits, targets.float())
-    total = 0.7 * focal + 0.3 * dice
-    if tsdf_pred is not None and tsdf_target is not None:
-        total = total + 0.15 * functional.smooth_l1_loss(tsdf_pred, tsdf_target)
+    """Combined Focal (gamma=2) + Soft-Dice + optional Truncated-SDF boundary loss (fp32-safe)."""
+    with torch.amp.autocast(logits.device.type, enabled=False):
+        lg_f = logits.float()
+        tgt_f = targets.float()
+        focal = alpha_balanced_focal_loss(
+            lg_f,
+            tgt_f,
+            positive_class_weight=positive_class_weight,
+            gamma=2.0,
+        )
+        dice = soft_dice_loss(lg_f, tgt_f)
+        total = 0.7 * focal + 0.3 * dice
+        if tsdf_pred is not None and tsdf_target is not None:
+            total = total + 0.15 * functional.smooth_l1_loss(tsdf_pred.float(), tsdf_target.float())
     return total
 
 
