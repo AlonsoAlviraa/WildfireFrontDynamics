@@ -100,7 +100,7 @@ class RandersHurdleNBNet(nn.Module):
 
         # Monotone TSDF -> conditional logit scale & bounded spotting residual per horizon
         num_h = len(spec.horizons)
-        self.log_beta = nn.Parameter(torch.zeros(1, num_h, 1, 1))
+        self.log_beta = nn.Parameter(torch.full((1, num_h, 1, 1), -0.7))
         self.spot_head = nn.Conv2d(c, num_h, kernel_size=1)
         nn.init.zeros_(self.spot_head.weight)
         if self.spot_head.bias is not None:
@@ -327,23 +327,47 @@ class DecoupledRandersHurdleLoss(nn.Module):
         else:
             tsdf_loss = cond_logits.sum() * 0.0
 
-        lovasz_loss = soft_lovasz_hinge(cond_logits, target_pos, active_mask_4d)
+        num_h = cond_logits.shape[1]
+        lovasz_terms = [
+            soft_lovasz_hinge(cond_logits[:, h], target_pos[:, h], active_mask_4d[:, h])
+            for h in range(num_h)
+        ]
+        lovasz_loss = torch.stack(lovasz_terms).mean()
 
-        # 3. Marginal probability calibration: detach cond_prob on dormant slices!
+        # 3. Marginal calibration: pooled Focal-Tversky (active) + quadratic FP penalty (dormant)
+        #    Detaches cond_prob on dormant slices so velocity tensors (G, b) stay isolated.
         cond_for_marginal = torch.where(
             is_active.unsqueeze(-1).unsqueeze(-1),
             cond_prob,
             cond_prob.detach(),
         )
         marginal = (p_active.unsqueeze(-1).unsqueeze(-1) * cond_for_marginal).clamp(1e-6, 1.0 - 1e-6)
-        nb_f = (candidate_mask > 0.5).expand_as(marginal).float()
+        cand_bool = candidate_mask[:, 0] > 0.5
         with torch.amp.autocast(marginal.device.type, enabled=False):
-            m_bce = (
-                functional.binary_cross_entropy(
-                    marginal.float(), target_pos.float(), reduction="none"
+            marg_f = marginal.float()
+            tgt_f = target_pos.float()
+            is_act_float = is_active.float()
+            m_act_losses = []
+            has_act_terms = []
+            for h in range(num_h):
+                act_h = (is_active[:, h].unsqueeze(-1).unsqueeze(-1) & cand_bool).float()
+                m_h = marg_f[:, h]
+                t_h = tgt_f[:, h]
+                tp_h = (m_h * t_h * act_h).sum()
+                fp_h = (m_h * (1.0 - t_h) * act_h).sum()
+                fn_h = ((1.0 - m_h) * t_h * act_h).sum()
+                m_tv_h = (tp_h + 1e-4) / (
+                    tp_h + self.tversky_alpha * fp_h + self.tversky_beta * fn_h + 1e-4
                 )
-                * nb_f
-            ).sum() / nb_f.sum().clamp_min(1.0)
+                has_act_h = is_act_float[:, h].sum().clamp_max(1.0)
+                m_act_losses.append(torch.pow(1.0 - m_tv_h, self.tversky_gamma) * has_act_h)
+                has_act_terms.append(has_act_h)
+            has_act_sum = torch.stack(has_act_terms).sum().clamp_min(1.0)
+            m_act_loss = torch.stack(m_act_losses).sum() / has_act_sum
+
+            dorm_f = ((~is_active).unsqueeze(-1).unsqueeze(-1) & (candidate_mask > 0.5)).float()
+            dorm_fp = (marg_f.pow(2.0) * dorm_f).sum() / dorm_f.sum().clamp_min(1.0)
+            m_bce = m_act_loss + 2.0 * dorm_fp
 
         total = (
             self.w_hurdle * hurdle_loss

@@ -33,7 +33,6 @@ if str(ROOT) not in sys.path:
 from wildfire_front.ml.d4_vector_aug import transform_sincos_channels_d4
 from wildfire_front.ml.hourly_firegraph import FireGraphNet, FireGraphNetSpec
 from wildfire_front.ml.hourly_front import features as causal_hourly_features
-from wildfire_front.ml.hourly_front import score as score_hourly_front
 from wildfire_front.ml.hourly_randers_hurdle import (
     DecoupledRandersHurdleLoss,
     RandersHurdleNBNet,
@@ -530,12 +529,19 @@ def evaluate_gofer_val(
     *,
     p_threshold: float = 0.45,
     thresholds: Sequence[float] | None = None,
+    val_batch_size: int = 16,
 ) -> dict[str, Any]:
-    """Evaluate pooled GOFER VAL growth_iou on native uncropped resolutions in a single cached pass."""
+    """Evaluate pooled GOFER VAL growth_iou on native uncropped resolutions with batched GPU forward passes."""
+    del p_threshold
     was_training = model.training
     model.eval()
-    thr_list = tuple(float(t) for t in thresholds) if thresholds is not None else (float(p_threshold),)
+    thr_list = (
+        tuple(float(t) for t in thresholds)
+        if thresholds is not None
+        else (0.08, 0.12, 0.16, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.55)
+    )
     use_bf16 = device.type == "cuda"
+    val_bs = max(1, int(val_batch_size))
     try:
         stats: dict[float, dict[str, Any]] = {
             t: {
@@ -551,72 +557,115 @@ def evaluate_gofer_val(
             for t in thr_list
         }
 
-        for idx in range(len(val_ds)):
-            item = val_ds[idx]
-            h0, w0 = int(item["orig_h"]), int(item["orig_w"])
-            feats = item["features"].unsqueeze(0).to(device)
-            cur = item["current"].unsqueeze(0).to(device)
-            cand = item["candidate"].unsqueeze(0).to(device)
+        n_cases = len(val_ds)
+        for start in range(0, n_cases, val_bs):
+            chunk = [val_ds[idx] for idx in range(start, min(n_cases, start + val_bs))]
+            bs = len(chunk)
+            in_ch = int(chunk[0]["features"].shape[0])
+            raw_max_h = max(int(it["features"].shape[1]) for it in chunk)
+            raw_max_w = max(int(it["features"].shape[2]) for it in chunk)
+            pad_h = ((raw_max_h + 3) // 4) * 4
+            pad_w = ((raw_max_w + 3) // 4) * 4
+
+            feats_b = torch.zeros((bs, in_ch, pad_h, pad_w), dtype=torch.float32)
+            feats_b[:, : min(5, in_ch)] = 3.0
+            cur_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
+            cand_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
+            for b_i, it in enumerate(chunk):
+                hi, wi = int(it["features"].shape[1]), int(it["features"].shape[2])
+                feats_b[b_i, :, :hi, :wi] = it["features"]
+                cur_b[b_i, :, :hi, :wi] = it["current"]
+                cand_b[b_i, :, :hi, :wi] = it["candidate"]
+
+            feats_dev = feats_b.to(device, non_blocking=True)
+            cur_dev = cur_b.to(device, non_blocking=True)
+            cand_dev = cand_b.to(device, non_blocking=True)
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(feats, cur, cand, control_seed=1337 + idx)
-            probs = out["marginal_prob"][0, :, :h0, :w0].float().detach().cpu().numpy()
+                out = model(feats_dev, cur_dev, cand_dev, control_seed=1337 + start)
+            probs_b = out["marginal_prob"].float().detach().cpu().numpy()
 
-            cur_np = (item["current"][0, :h0, :w0].numpy()) > 0.5
-            tgt_np = (item["target_full"][:, :h0, :w0].numpy()) > 0.5
+            for b_i, it in enumerate(chunk):
+                h0, w0 = int(it["orig_h"]), int(it["orig_w"])
+                probs = probs_b[b_i, :, :h0, :w0]
+                cur_np = (it["current"][0, :h0, :w0].numpy()) > 0.5
+                not_cur = ~cur_np
+                tgt_np = (it["target_full"][:, :h0, :w0].numpy()) > 0.5
 
-            for k, h_hr in enumerate((1, 2, 3)):
-                tgt_g = tgt_np[k] & (~cur_np)
-                is_active_gt = bool(tgt_np[k].any() and tgt_g.any())
-                for thr in thr_list:
-                    st = stats[thr]
-                    pred_growth = (probs[k] >= thr) & (~cur_np)
-                    pred_full = cur_np | pred_growth
-                    m = score_hourly_front(pred_full, tgt_np[k], cur_np, resolution=500)
-                    if is_active_gt:
-                        st["active_origins"][h_hr] += 1
-                        if not pred_growth.any():
-                            st["zero_pred_active"][h_hr] += 1
-                        st["inter"][h_hr] += int(np.count_nonzero(pred_growth & tgt_g))
-                        st["union"][h_hr] += int(np.count_nonzero(pred_growth | tgt_g))
-                        if m["growth_iou"] is not None:
-                            st["case_ious"][h_hr].append(float(m["growth_iou"]))
-                    else:
-                        st["dormant_total"][h_hr] += 1
-                        st["dormant_fp_px"][h_hr] += int(m["dormant_false_positive_pixels"] or 0)
-                        if m["no_growth_correct"]:
-                            st["dormant_correct"][h_hr] += 1
+                for k, h_hr in enumerate((1, 2, 3)):
+                    tgt_g = tgt_np[k] & not_cur
+                    is_active_gt = bool(tgt_np[k].any() and tgt_g.any())
+                    tgt_g_cnt = int(np.count_nonzero(tgt_g)) if is_active_gt else 0
+                    prob_k = probs[k]
+                    for thr in thr_list:
+                        st = stats[thr]
+                        pred_growth = (prob_k >= thr) & not_cur
+                        if is_active_gt:
+                            st["active_origins"][h_hr] += 1
+                            pred_cnt = int(np.count_nonzero(pred_growth))
+                            if pred_cnt == 0:
+                                st["zero_pred_active"][h_hr] += 1
+                                st["union"][h_hr] += tgt_g_cnt
+                                st["case_ious"][h_hr].append(0.0)
+                            else:
+                                inter_k = int(np.count_nonzero(pred_growth & tgt_g))
+                                union_k = int(np.count_nonzero(pred_growth | tgt_g))
+                                st["inter"][h_hr] += inter_k
+                                st["union"][h_hr] += union_k
+                                st["case_ious"][h_hr].append(
+                                    float(inter_k / union_k) if union_k > 0 else 0.0
+                                )
+                        else:
+                            fp_px = int(np.count_nonzero(pred_growth))
+                            st["dormant_total"][h_hr] += 1
+                            st["dormant_fp_px"][h_hr] += fp_px
+                            if fp_px == 0:
+                                st["dormant_correct"][h_hr] += 1
 
-        best_report: dict[str, Any] | None = None
-        best_avg_iou = -1.0
-        for thr in thr_list:
-            st = stats[thr]
-            pooled_iou = {
-                h: (st["inter"][h] / st["union"][h] if st["union"][h] > 0 else 0.0) for h in (1, 2, 3)
-            }
-            mean_case_iou = {
-                h: (float(np.mean(st["case_ious"][h])) if st["case_ious"][h] else 0.0) for h in (1, 2, 3)
-            }
-            report = {
-                "pooled_growth_iou": pooled_iou,
-                "mean_case_growth_iou": mean_case_iou,
-                "active_origins": st["active_origins"],
-                "zero_pred_active_origins": st["zero_pred_active"],
-                "dormant_accuracy": {
-                    h: (st["dormant_correct"][h] / st["dormant_total"][h] if st["dormant_total"][h] > 0 else 1.0)
-                    for h in (1, 2, 3)
-                },
-                "dormant_fp_pixels": st["dormant_fp_px"],
-                "beats_dormant6_all_horizons": all(
-                    pooled_iou[h] > VAL_LEADER_GROWTH_IOU[h] for h in (1, 2, 3)
-                ),
-                "threshold": thr,
-            }
-            avg = float(np.mean(list(pooled_iou.values())))
-            if avg > best_avg_iou:
-                best_avg_iou = avg
-                best_report = report
-        assert best_report is not None
-        return best_report
+        pooled_iou: dict[int, float] = {}
+        mean_case_iou: dict[int, float] = {}
+        active_origins: dict[int, int] = {}
+        zero_pred_active: dict[int, int] = {}
+        dormant_accuracy: dict[int, float] = {}
+        dormant_fp_pixels: dict[int, int] = {}
+        thresholds_by_horizon: dict[int, float] = {}
+
+        for h_hr in (1, 2, 3):
+            best_h_thr = thr_list[0]
+            best_h_iou = -1.0
+            for thr in thr_list:
+                st_t = stats[thr]
+                u_h = st_t["union"][h_hr]
+                iou_h = (st_t["inter"][h_hr] / u_h) if u_h > 0 else 0.0
+                if iou_h > best_h_iou:
+                    best_h_iou = iou_h
+                    best_h_thr = thr
+            st_best = stats[best_h_thr]
+            thresholds_by_horizon[h_hr] = best_h_thr
+            pooled_iou[h_hr] = best_h_iou
+            mean_case_iou[h_hr] = (
+                float(np.mean(st_best["case_ious"][h_hr])) if st_best["case_ious"][h_hr] else 0.0
+            )
+            active_origins[h_hr] = st_best["active_origins"][h_hr]
+            zero_pred_active[h_hr] = st_best["zero_pred_active"][h_hr]
+            d_tot = st_best["dormant_total"][h_hr]
+            dormant_accuracy[h_hr] = (
+                float(st_best["dormant_correct"][h_hr] / d_tot) if d_tot > 0 else 1.0
+            )
+            dormant_fp_pixels[h_hr] = st_best["dormant_fp_px"][h_hr]
+
+        return {
+            "pooled_growth_iou": pooled_iou,
+            "mean_case_growth_iou": mean_case_iou,
+            "active_origins": active_origins,
+            "zero_pred_active_origins": zero_pred_active,
+            "dormant_accuracy": dormant_accuracy,
+            "dormant_fp_pixels": dormant_fp_pixels,
+            "beats_dormant6_all_horizons": all(
+                pooled_iou[h] > VAL_LEADER_GROWTH_IOU[h] for h in (1, 2, 3)
+            ),
+            "thresholds_by_horizon": thresholds_by_horizon,
+            "threshold": dict(thresholds_by_horizon),
+        }
     finally:
         model.train(was_training)
 
@@ -631,7 +680,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--crop-size", type=int, default=96)
     parser.add_argument("--base-channels", type=int, default=24)
-    parser.add_argument("--eikonal-iters", type=int, default=36)
+    parser.add_argument("--eikonal-iters", type=int, default=24)
     parser.add_argument("--lr", type=float, default=5e-4)
     parser.add_argument("--dry-run-max-cases", type=int, default=None)
     parser.add_argument("--pretrain-pyrostack-dir", type=Path, default=None)
@@ -645,6 +694,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.set_float32_matmul_precision("high")
 
     model = build_track1_model(
         args.arch,
@@ -701,7 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             cand,
                             wind_xy=w_xy,
                             slope_xy=s_xy,
-                            horizons=(12.0, 12.0, 12.0),
+                            horizons=(2.0, 2.0, 2.0),
                             control_seed=c_seed,
                         )
                     else:
@@ -789,8 +840,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise FloatingPointError(f"Non-finite cumulative loss at epoch {epoch}")
         mean_train_loss = float(loss_sum.item()) / max(1, n_batches)
 
-        # Threshold sweep strictly inside VAL (1 cached forward pass across thresholds)
-        best_val_res = evaluate_gofer_val(model, val_ds, device, thresholds=(0.35, 0.45, 0.55))
+        # Threshold sweep strictly inside VAL (batched GPU pass + independent horizon thresholds)
+        best_val_res = evaluate_gofer_val(
+            model,
+            val_ds,
+            device,
+            thresholds=(0.08, 0.12, 0.16, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.55),
+        )
         best_val_avg = float(np.mean(list(best_val_res["pooled_growth_iou"].values())))
 
         epoch_row = {
