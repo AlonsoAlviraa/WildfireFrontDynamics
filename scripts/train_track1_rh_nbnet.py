@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import sys
 import time
@@ -23,22 +24,26 @@ from typing import Any
 
 import numpy as np
 import torch
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, uniform_filter
 from torch.utils.data import DataLoader, Dataset
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from wildfire_front.ml.d4_vector_aug import transform_sincos_channels_d4
-from wildfire_front.ml.hourly_firegraph import FireGraphNet, FireGraphNetSpec
-from wildfire_front.ml.hourly_front import features as causal_hourly_features
-from wildfire_front.ml.hourly_randers_hurdle import (
+from wildfire_front.ml.d4_vector_aug import (  # noqa: E402
+    invert_spatial_d4,
+    transform_sincos_channels_d4,
+)
+from wildfire_front.ml.hourly_firegraph import FireGraphNet, FireGraphNetSpec  # noqa: E402
+from wildfire_front.ml.hourly_front import features as causal_hourly_features  # noqa: E402
+from wildfire_front.ml.hourly_randers_hurdle import (  # noqa: E402
     DecoupledRandersHurdleLoss,
     RandersHurdleNBNet,
     RHNBNetSpec,
 )
-from wildfire_front.ml.physics_controls import VALID_CONTROL_MODES, ControlMode
+from wildfire_front.ml.physics_controls import VALID_CONTROL_MODES, ControlMode  # noqa: E402
+from wildfire_front.ml.wsts_utae_ar_physics import ModelEMA  # noqa: E402
 
 GOFER_TRAIN_FIRES: tuple[str, ...] = (
     "August Complex",
@@ -247,7 +252,7 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
         self.crop_size = crop_size
         self.augment_d4 = augment_d4
         self.rng = np.random.default_rng(seed)
-        self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
         for row in self.rows:
             with np.load(self.dataset_root / str(row["path"]), allow_pickle=False) as arr:
                 history = arr["history"]
@@ -257,19 +262,24 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             feat = np.transpose(base, (2, 0, 1)).astype(np.float32)  # [11, H, W]
             # Robust normalization on distance channels (first 5 km channels)
             feat[:5] = np.clip(feat[:5] / 10.0, -3.0, 3.0)
+            # 100% causal observed hourly spread-velocity field (vx, vy) from t-1 -> t perimeter growth
+            recent_disp = np.clip(base[:, :, 3], 0.0, 5.0)
+            vx = uniform_filter(recent_disp * base[:, :, 5], size=7)
+            vy = uniform_filter(recent_disp * base[:, :, 6], size=7)
+            wind_xy = np.clip(np.stack((vx, vy), axis=0), -2.0, 2.0).astype(np.float16)
             current = (history[-1] > 0).astype(np.uint8)
             cand_u8 = candidate.astype(np.uint8)
             tsdfs = np.stack([_mask_to_tsdf(targets[h] > 0.5) for h in range(targets.shape[0])], axis=0)
             self._cache.append(
-                (feat.astype(np.float16), current, cand_u8, targets, tsdfs.astype(np.float16))
+                (feat.astype(np.float16), current, cand_u8, targets, tsdfs.astype(np.float16), wind_xy)
             )
 
     def __len__(self) -> int:
         return len(self.rows)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        feat_h, cur_u, cand_u, tgt_u, tsdf_h = self._cache[index]
-        feat, current, cand, targets, tsdfs, orig_hw, _ = _pad_or_crop_case(
+        feat_h, cur_u, cand_u, tgt_u, tsdf_h, wind_h = self._cache[index]
+        feat, current, cand, targets, tsdfs, orig_hw, (wind_p,) = _pad_or_crop_case(
             feat_h.astype(np.float32),
             cur_u.astype(np.float32),
             cand_u.astype(np.float32),
@@ -277,12 +287,14 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             tsdf_h.astype(np.float32),
             crop_size=self.crop_size,
             rng=self.rng if self.crop_size is not None else None,
+            extra_fields=(wind_h.astype(np.float32),),
         )
         feat_t = torch.from_numpy(feat.copy())
         cur_t = torch.from_numpy(current.copy()).unsqueeze(0)
         cand_t = torch.from_numpy(cand.copy()).unsqueeze(0)
         tgt_t = torch.from_numpy(targets.copy())
         tsdf_t = torch.from_numpy(tsdfs.copy())
+        wind_t = torch.from_numpy(wind_p.copy())
 
         if self.augment_d4:
             op_idx = int(self.rng.integers(0, 8))
@@ -295,6 +307,11 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             work = transform_sincos_channels_d4(work, ((5, 6),), op_idx)
             work[:, 6] = -work[:, 6]
             feat_t = work.squeeze(0)
+            w_work = wind_t.unsqueeze(0).clone()
+            w_work[:, 1] = -w_work[:, 1]
+            w_work = transform_sincos_channels_d4(w_work, ((0, 1),), op_idx)
+            w_work[:, 1] = -w_work[:, 1]
+            wind_t = w_work.squeeze(0)
             cur_t = transform_sincos_channels_d4(cur_t.unsqueeze(0), (), op_idx).squeeze(0)
             cand_t = transform_sincos_channels_d4(cand_t.unsqueeze(0), (), op_idx).squeeze(0)
             tgt_t = transform_sincos_channels_d4(tgt_t.unsqueeze(0), (), op_idx).squeeze(0)
@@ -308,6 +325,7 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             "target_full": tgt_t,
             "target_growth": growth,
             "target_tsdf": tsdf_t,
+            "wind_xy": wind_t,
             "orig_h": orig_hw[0],
             "orig_w": orig_hw[1],
             "case_id": str(self.rows[index]["id"]),
@@ -521,15 +539,41 @@ def build_track1_model(
     raise ValueError(f"Unsupported Track 1 architecture {arch!r}")
 
 
+def _apply_d4_track1_batch(
+    feats: torch.Tensor,
+    cur: torch.Tensor,
+    cand: torch.Tensor,
+    wind: torch.Tensor,
+    op_idx: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    if op_idx == 0:
+        return feats, cur, cand, wind
+    f_w = feats.clone()
+    if f_w.shape[1] >= 7:
+        f_w[:, 6] = -f_w[:, 6]
+        f_w = transform_sincos_channels_d4(f_w, ((5, 6),), op_idx)
+        f_w[:, 6] = -f_w[:, 6]
+    else:
+        f_w = transform_sincos_channels_d4(f_w, (), op_idx)
+    w_w = wind.clone()
+    w_w[:, 1] = -w_w[:, 1]
+    w_w = transform_sincos_channels_d4(w_w, ((0, 1),), op_idx)
+    w_w[:, 1] = -w_w[:, 1]
+    c_w = transform_sincos_channels_d4(cur, (), op_idx)
+    ca_w = transform_sincos_channels_d4(cand, (), op_idx)
+    return f_w, c_w, ca_w, w_w
+
+
 @torch.no_grad()
 def evaluate_gofer_val(
     model: torch.nn.Module,
-    val_ds: GOFERHourlyDataset,
+    val_ds: Sequence[dict[str, Any]] | GOFERHourlyDataset,
     device: torch.device,
     *,
     p_threshold: float = 0.45,
     thresholds: Sequence[float] | None = None,
-    val_batch_size: int = 16,
+    val_batch_size: int = 8,
+    tta_views: int = 1,
 ) -> dict[str, Any]:
     """Evaluate pooled GOFER VAL growth_iou on native uncropped resolutions with batched GPU forward passes."""
     del p_threshold
@@ -542,7 +586,10 @@ def evaluate_gofer_val(
     )
     use_bf16 = device.type == "cuda"
     val_bs = max(1, int(val_batch_size))
+    n_views = max(1, min(8, int(tta_views)))
     try:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         stats: dict[float, dict[str, Any]] = {
             t: {
                 "inter": {1: 0, 2: 0, 3: 0},
@@ -571,18 +618,38 @@ def evaluate_gofer_val(
             feats_b[:, : min(5, in_ch)] = 3.0
             cur_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
             cand_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
+            wind_b = torch.zeros((bs, 2, pad_h, pad_w), dtype=torch.float32)
             for b_i, it in enumerate(chunk):
                 hi, wi = int(it["features"].shape[1]), int(it["features"].shape[2])
                 feats_b[b_i, :, :hi, :wi] = it["features"]
                 cur_b[b_i, :, :hi, :wi] = it["current"]
                 cand_b[b_i, :, :hi, :wi] = it["candidate"]
+                if "wind_xy" in it:
+                    wind_b[b_i, :, :hi, :wi] = it["wind_xy"]
 
             feats_dev = feats_b.to(device, non_blocking=True)
             cur_dev = cur_b.to(device, non_blocking=True)
             cand_dev = cand_b.to(device, non_blocking=True)
+            wind_dev = wind_b.to(device, non_blocking=True)
+            prob_acc: torch.Tensor | None = None
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(feats_dev, cur_dev, cand_dev, control_seed=1337 + start)
-            probs_b = out["marginal_prob"].float().detach().cpu().numpy()
+                for op_idx in range(n_views):
+                    f_v, c_v, ca_v, w_v = _apply_d4_track1_batch(
+                        feats_dev, cur_dev, cand_dev, wind_dev, op_idx
+                    )
+                    out = model(
+                        f_v,
+                        c_v,
+                        ca_v,
+                        wind_xy=w_v,
+                        control_seed=1337 + start + op_idx,
+                    )
+                    p_v = out["marginal_prob"].float()
+                    if op_idx != 0:
+                        p_v = invert_spatial_d4(p_v, op_idx)
+                    prob_acc = p_v if prob_acc is None else (prob_acc + p_v)
+            assert prob_acc is not None
+            probs_b = (prob_acc / float(n_views)).detach().cpu().numpy()
 
             for b_i, it in enumerate(chunk):
                 h0, w0 = int(it["orig_h"]), int(it["orig_w"])
@@ -682,8 +749,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--base-channels", type=int, default=24)
     parser.add_argument("--eikonal-iters", type=int, default=24)
     parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--weight-decay", type=float, default=3e-2)
+    parser.add_argument("--warmup-epochs", type=int, default=1)
+    parser.add_argument("--ema-decay", type=float, default=0.992)
+    parser.add_argument("--eval-tta", type=int, default=4)
     parser.add_argument("--dry-run-max-cases", type=int, default=None)
     parser.add_argument("--pretrain-pyrostack-dir", type=Path, default=None)
+    parser.add_argument("--pretrain-save-ckpt", type=Path, default=None)
+    parser.add_argument("--pretrain-load-ckpt", type=Path, default=None)
     parser.add_argument("--firewall-json", type=Path, default=None)
     parser.add_argument("--pretrain-epochs", type=int, default=3)
     parser.add_argument("--pretrain-max-samples", type=int, default=600)
@@ -709,8 +782,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     last_ckpt_path = args.out_dir / f"last_{args.arch}_{args.control_mode}.pt"
     can_resume = args.resume and last_ckpt_path.is_file()
 
-    # Stage A: Optional PyroStack sub-daily + HRRR/RTMA + LANDFIRE pretraining (skipped if resuming fine-tune)
-    if (
+    # Stage A: Load shared Stage A weights OR run PyroStack pretraining (skipped if resuming fine-tune)
+    if not can_resume and args.pretrain_load_ckpt is not None and args.pretrain_load_ckpt.is_file():
+        st_ckpt = torch.load(args.pretrain_load_ckpt, map_location=device, weights_only=True)
+        model.load_state_dict(st_ckpt["model"])
+        print(f"[Track1 Pretrain Load] Loaded shared Stage A init from {args.pretrain_load_ckpt}", flush=True)
+    elif (
         args.pretrain_pyrostack_dir is not None
         and args.pretrain_pyrostack_dir.is_dir()
         and not can_resume
@@ -730,7 +807,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             num_workers=num_w,
             pin_memory=(device.type == "cuda"),
         )
-        ps_opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
+        ps_opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         for p_ep in range(1, args.pretrain_epochs + 1):
             model.train()
             p_loss_t = torch.zeros((), device=device)
@@ -767,6 +844,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"loss={float(p_loss_t.item()) / max(1, len(ps_loader)):.4f}",
                 flush=True,
             )
+        if args.pretrain_save_ckpt is not None:
+            args.pretrain_save_ckpt.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(
+                {"model": model.state_dict(), "pretrain_epochs": args.pretrain_epochs},
+                args.pretrain_save_ckpt,
+            )
+            print(f"[Track1 Pretrain Save] Saved shared Stage A init to {args.pretrain_save_ckpt}", flush=True)
 
     train_ds = GOFERHourlyDataset(
         args.data_root,
@@ -793,24 +877,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         pin_memory=(device.type == "cuda"),
     )
 
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, args.epochs * len(train_loader))
-    )
+    ema = ModelEMA(model, decay=args.ema_decay)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    total_steps = max(1, args.epochs * len(train_loader))
+    warmup_steps = min(total_steps - 1, max(0, int(args.warmup_epochs) * len(train_loader)))
+
+    def _lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     start_epoch = 1
     best_mean_iou = -1.0
+    best_source = "raw"
     history: list[dict[str, Any]] = []
     if can_resume:
         ckpt = torch.load(last_ckpt_path, map_location=device, weights_only=True)
         model.load_state_dict(ckpt["model"])
+        if "ema" in ckpt:
+            ema.shadow = {k: v.to(device) for k, v in ckpt["ema"].items()}
         optimizer.load_state_dict(ckpt["optimizer"])
         scheduler.load_state_dict(ckpt["scheduler"])
         start_epoch = int(ckpt["epoch"]) + 1
         best_mean_iou = float(ckpt.get("best_mean_iou", -1.0))
+        best_source = str(ckpt.get("best_source", "raw"))
         history = list(ckpt.get("history", []))
         print(f"[Track1 Resume] Resuming {args.arch}/{args.control_mode} from epoch {start_epoch}", flush=True)
+
+    best_path = args.out_dir / f"best_{args.arch}_{args.control_mode}.pt"
+    rep_path = args.out_dir / f"REPORT_{args.arch}_{args.control_mode}.json"
 
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
@@ -821,18 +920,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             feats = batch["features"].to(device, non_blocking=True)
             cur = batch["current"].to(device, non_blocking=True)
             cand = batch["candidate"].to(device, non_blocking=True)
+            wind = batch["wind_xy"].to(device, non_blocking=True)
             tgt_g = batch["target_growth"].to(device, non_blocking=True)
             tgt_tsdf = batch["target_tsdf"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(feats, cur, cand, control_seed=args.seed + epoch * 1000 + b_idx)
+                out = model(feats, cur, cand, wind_xy=wind, control_seed=args.seed + epoch * 1000 + b_idx)
                 losses = criterion(out, tgt_g, cand, target_tsdf=tgt_tsdf)
                 loss = losses["total"]
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
             scheduler.step()
+            ema.update(model)
             loss_sum = loss_sum + loss.detach()
             n_batches += 1
 
@@ -841,34 +942,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         mean_train_loss = float(loss_sum.item()) / max(1, n_batches)
 
         # Threshold sweep strictly inside VAL (batched GPU pass + independent horizon thresholds)
-        best_val_res = evaluate_gofer_val(
-            model,
-            val_ds,
-            device,
-            thresholds=(0.08, 0.12, 0.16, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.55),
-        )
-        best_val_avg = float(np.mean(list(best_val_res["pooled_growth_iou"].values())))
+        val_thrs = (0.08, 0.12, 0.16, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.55)
+        raw_res = evaluate_gofer_val(model, val_ds, device, thresholds=val_thrs, val_batch_size=8, tta_views=1)
+        cand_res = raw_res
+        cand_avg = float(np.mean(list(raw_res["pooled_growth_iou"].values())))
+        cand_src = "raw"
+
+        if epoch >= 2:
+            saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            try:
+                model.load_state_dict(ema.shadow)
+                ema_res = evaluate_gofer_val(model, val_ds, device, thresholds=val_thrs, val_batch_size=8, tta_views=1)
+                ema_avg = float(np.mean(list(ema_res["pooled_growth_iou"].values())))
+                if ema_avg > cand_avg:
+                    cand_res = ema_res
+                    cand_avg = ema_avg
+                    cand_src = "ema"
+            finally:
+                model.load_state_dict(saved_state)
 
         epoch_row = {
             "epoch": epoch,
             "train_loss": mean_train_loss,
-            "val_mean_growth_iou": best_val_avg,
-            "val": best_val_res,
+            "val_mean_growth_iou": cand_avg,
+            "selected_source": cand_src,
+            "val": cand_res,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
         history.append(epoch_row)
         print(
-            f"[Track1 {args.arch} ctrl={args.control_mode}] ep={epoch}/{args.epochs} "
-            f"loss={epoch_row['train_loss']:.4f} val_iou={best_val_res['pooled_growth_iou']} "
-            f"zero_active={best_val_res['zero_pred_active_origins']}",
+            f"[Track1 {args.arch} ctrl={args.control_mode}] ep={epoch}/{args.epochs} src={cand_src} "
+            f"loss={epoch_row['train_loss']:.4f} val_iou={cand_res['pooled_growth_iou']} "
+            f"thr={cand_res['thresholds_by_horizon']} zero_active={cand_res['zero_pred_active_origins']}",
             flush=True,
         )
 
-        if best_val_avg > best_mean_iou:
-            best_mean_iou = best_val_avg
-            best_path = args.out_dir / f"best_{args.arch}_{args.control_mode}.pt"
+        if cand_avg > best_mean_iou:
+            best_mean_iou = cand_avg
+            best_source = cand_src
+            best_weights = ema.shadow if cand_src == "ema" else model.state_dict()
             torch.save(
-                {"epoch": epoch, "model": model.state_dict(), "val": best_val_res, "args": {k: str(v) for k, v in vars(args).items()}},
+                {
+                    "epoch": epoch,
+                    "source": best_source,
+                    "model": best_weights,
+                    "val": cand_res,
+                    "args": {k: str(v) for k, v in vars(args).items()},
+                },
                 best_path,
             )
             ckpt_sha = hashlib.sha256(best_path.read_bytes()).hexdigest()
@@ -877,27 +997,45 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "arch": args.arch,
                 "control_mode": args.control_mode,
                 "best_epoch": epoch,
+                "best_source": best_source,
                 "best_val_mean_growth_iou": best_mean_iou,
-                "best_val_metrics": best_val_res,
+                "best_val_metrics": cand_res,
                 "baseline_dormant6_val_iou": VAL_LEADER_GROWTH_IOU,
                 "checkpoint_sha256": ckpt_sha,
                 "test_evaluated": False,
                 "history": history,
             }
-            (args.out_dir / f"REPORT_{args.arch}_{args.control_mode}.json").write_text(
-                json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8"
-            )
+            rep_path.write_text(json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8")
 
         torch.save(
             {
                 "epoch": epoch,
                 "model": model.state_dict(),
+                "ema": ema.shadow,
                 "optimizer": optimizer.state_dict(),
                 "scheduler": scheduler.state_dict(),
                 "best_mean_iou": best_mean_iou,
+                "best_source": best_source,
                 "history": history,
             },
             last_ckpt_path,
+        )
+
+    if best_path.is_file() and rep_path.is_file() and args.eval_tta > 1:
+        best_ckpt = torch.load(best_path, map_location=device, weights_only=True)
+        model.load_state_dict(best_ckpt["model"])
+        tta_res = evaluate_gofer_val(
+            model, val_ds, device, val_batch_size=8, tta_views=args.eval_tta
+        )
+        rep = json.loads(rep_path.read_text(encoding="utf-8"))
+        rep["best_val_tta_views"] = int(args.eval_tta)
+        rep["best_val_tta_metrics"] = tta_res
+        rep["history"] = history
+        rep_path.write_text(json.dumps(rep, indent=2, default=str) + "\n", encoding="utf-8")
+        print(
+            f"[Track1 {args.arch} ctrl={args.control_mode} TTA={args.eval_tta}] "
+            f"val_iou={tta_res['pooled_growth_iou']} zero_active={tta_res['zero_pred_active_origins']}",
+            flush=True,
         )
     return 0
 

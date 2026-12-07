@@ -52,6 +52,8 @@ class RHNBNetSpec:
     eikonal_dx: float = 1.0
     eikonal_t_max: float = 20.0
     max_spot_logit: float = 2.0
+    hurdle_dropout: float = 0.20
+    bottleneck_dropout: float = 0.10
     control_mode: ControlMode = "none"
 
 
@@ -86,12 +88,14 @@ class RandersHurdleNBNet(nn.Module):
         self.enc2 = _ConvBlock(c, c * 2)
         self.shearlet = ShearletSpectralResidualBlock(c * 2, num_orientations=8, shearlet_kernel_size=7)
         self.bottleneck = _ConvBlock(c * 2, c * 4)
+        self.bottleneck_drop = nn.Dropout2d(spec.bottleneck_dropout)
 
         self.up2 = _ConvBlock(c * 4 + c * 2, c * 2)
         self.up1 = _ConvBlock(c * 2 + c, c)
 
         # 5 channels -> (l00, l10, l11, ux, uy)
         self.eikonal_param_head = nn.Conv2d(c, 5, kernel_size=1)
+        self.vel_prior_scale = nn.Parameter(torch.tensor(0.35))
         self.eikonal = DifferentiableRandersEikonal(
             dx=spec.eikonal_dx,
             t_max=spec.eikonal_t_max,
@@ -110,6 +114,7 @@ class RandersHurdleNBNet(nn.Module):
         self.hurdle_mlp = nn.Sequential(
             nn.Linear(c * 4 + num_h * 2, 64),
             nn.SiLU(inplace=True),
+            nn.Dropout(spec.hurdle_dropout),
             nn.Linear(64, num_h),
         )
 
@@ -162,7 +167,14 @@ class RandersHurdleNBNet(nn.Module):
 
         w_xy, s_xy = self._derive_dir_vectors(features, wind_xy, slope_xy, control_seed)
 
-        x_in = torch.cat((features, current_mask, candidate_mask), dim=1)
+        feat_in = features
+        if self.spec.control_mode != "none" and features.shape[1] >= 7:
+            feat_in = features.clone()
+            feat_in[:, 5:7] = apply_physics_control(
+                feat_in[:, 5:7], self.spec.control_mode, seed=control_seed + 43
+            )
+
+        x_in = torch.cat((feat_in, current_mask, candidate_mask), dim=1)
         e1 = self.stem(x_in)
         e1 = self.dual_gate(e1, current_mask)
         e1 = self.wind_attn(e1, w_xy)
@@ -170,7 +182,7 @@ class RandersHurdleNBNet(nn.Module):
 
         e2 = self.enc2(functional.max_pool2d(e1, kernel_size=2))
         e2 = self.shearlet(e2)
-        b = self.bottleneck(functional.max_pool2d(e2, kernel_size=2))
+        b = self.bottleneck_drop(self.bottleneck(functional.max_pool2d(e2, kernel_size=2)))
 
         u2 = functional.interpolate(b, size=e2.shape[-2:], mode="bilinear", align_corners=False)
         d2 = self.up2(torch.cat((u2, e2), dim=1))
@@ -183,7 +195,10 @@ class RandersHurdleNBNet(nn.Module):
             ctrl_drift = apply_physics_control(
                 raw_eik[:, 3:5], self.spec.control_mode, seed=control_seed + 31
             )
-            raw_eik = torch.cat((raw_eik[:, :3], ctrl_drift), dim=1)
+        else:
+            ctrl_drift = raw_eik[:, 3:5]
+        drift = ctrl_drift + self.vel_prior_scale.clamp(0.0, 2.0) * w_xy
+        raw_eik = torch.cat((raw_eik[:, :3], drift), dim=1)
 
         arrival_time, g_tensor, b_vec = self.eikonal(raw_eik, current_mask)
         tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
@@ -251,14 +266,14 @@ class DecoupledRandersHurdleLoss(nn.Module):
     def __init__(
         self,
         *,
-        tversky_alpha: float = 0.35,
-        tversky_beta: float = 0.65,
+        tversky_alpha: float = 0.40,
+        tversky_beta: float = 0.60,
         tversky_gamma: float = 1.5,
-        w_hurdle: float = 0.5,
+        w_hurdle: float = 0.35,
         w_tversky: float = 1.0,
         w_tsdf: float = 0.25,
         w_lovasz: float = 0.25,
-        w_marginal_bce: float = 0.5,
+        w_marginal_bce: float = 0.65,
     ) -> None:
         super().__init__()
         self.tversky_alpha = tversky_alpha
@@ -367,7 +382,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
 
             dorm_f = ((~is_active).unsqueeze(-1).unsqueeze(-1) & (candidate_mask > 0.5)).float()
             dorm_fp = (marg_f.pow(2.0) * dorm_f).sum() / dorm_f.sum().clamp_min(1.0)
-            m_bce = m_act_loss + 2.0 * dorm_fp
+            m_bce = m_act_loss + 0.5 * dorm_fp
 
         total = (
             self.w_hurdle * hurdle_loss

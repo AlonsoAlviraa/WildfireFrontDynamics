@@ -285,17 +285,33 @@ class PhysicsGatedUTAEAR(nn.Module):
         control_seed: int,
     ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         batch, steps, channels, height, width = observations.shape
-        last_frame = observations[:, -1]
+        if self.spec.control_mode != "none":
+            dir_chs = [c for c in (7, 40, 13, 41, 35, 42) if c < channels]
+            if dir_chs:
+                obs_in = observations.clone()
+                dir_block = obs_in[:, :, dir_chs].reshape(
+                    batch, steps * len(dir_chs), height, width
+                )
+                ctrl_block = apply_physics_control(
+                    dir_block, self.spec.control_mode, seed=control_seed + 7
+                ).reshape(batch, steps, len(dir_chs), height, width)
+                obs_in[:, :, dir_chs] = ctrl_block
+            else:
+                obs_in = observations
+        else:
+            obs_in = observations
+
+        last_frame = obs_in[:, -1]
         fire_cur = last_frame[:, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
         fire_prev = (
-            observations[:, -2, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
+            obs_in[:, -2, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
             if steps >= 2
             else fire_cur
         )
-        fire_old = observations[:, 0, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
+        fire_old = obs_in[:, 0, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
         fire_feats = self.fire_stem(torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old), dim=1))
 
-        flat = observations.reshape(batch * steps, channels, height, width)
+        flat = obs_in.reshape(batch * steps, channels, height, width)
         raw_feats = self.encoder(flat)
         feats = [raw_feats[idx].reshape(batch, steps, *raw_feats[idx].shape[1:]) for idx in self.stage_indices]
 

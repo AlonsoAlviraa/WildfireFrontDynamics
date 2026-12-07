@@ -221,3 +221,37 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
         assert loaded["logits"].shape == (2, 64, 64)
         assert loaded["targets"].shape == (2, 64, 64)
         assert np.all(np.isfinite(loaded["logits"]))
+
+
+def test_encoder_level_meteorological_control_ablation() -> None:
+    torch.manual_seed(3)
+    m_none = PhysicsGatedUTAEAR(
+        WSTSUTAEARSpec(
+            backbone_name="resnet18",
+            pretrained=False,
+            use_physics_attention=False,
+            control_mode="none",
+        )
+    )
+    m_const = PhysicsGatedUTAEAR(
+        WSTSUTAEARSpec(
+            backbone_name="resnet18",
+            pretrained=False,
+            use_physics_attention=False,
+            control_mode="constant",
+        )
+    )
+    m_const.load_state_dict(m_none.state_dict())
+    m_none.eval()
+    m_const.eval()
+
+    x = torch.randn(2, 5, 43, 64, 64)
+    x[0, :, 7] = 1.0
+    x[0, :, 40] = 0.0
+    x[1, :, 7] = -1.0
+    x[1, :, 40] = 0.5
+    with torch.no_grad():
+        y_none = m_none(x)
+        y_const = m_const(x)
+    assert isinstance(y_none, torch.Tensor) and isinstance(y_const, torch.Tensor)
+    assert not torch.allclose(y_none, y_const, atol=1e-5)

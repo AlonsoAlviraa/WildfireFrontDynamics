@@ -64,12 +64,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-root", type=Path, default=def_out)
     parser.add_argument("--pyrostack-dir", type=Path, default=def_ps)
     parser.add_argument("--firewall-json", type=Path, default=def_fw)
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--control-epochs", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=10)
+    parser.add_argument("--control-epochs", type=int, default=10)
     parser.add_argument("--batch-size", type=int, default=24)
     parser.add_argument("--base-channels", type=int, default=32)
     parser.add_argument("--eikonal-iters", type=int, default=24)
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=3e-2)
+    parser.add_argument("--eval-tta", type=int, default=4)
     parser.add_argument("--dry-run-max-cases", type=int, default=None)
     parser.add_argument("--force-retrain", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -90,6 +92,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     pyrostack_ready = args.pyrostack_dir.is_dir() and (
         (args.pyrostack_dir / ".DONE").is_file() or any(args.pyrostack_dir.rglob("farea.tif"))
     )
+    stage_a_ckpt = args.out_root / "pyrostack_stageA_init.pt"
 
     results: list[tuple[str, str, dict[str, object]]] = []
     with log_path.open("a", encoding="utf-8") as log_f:
@@ -130,14 +133,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(args.eikonal_iters),
                 "--lr",
                 str(args.lr),
+                "--weight-decay",
+                str(args.weight_decay),
+                "--eval-tta",
+                str(args.eval_tta),
                 "--resume",
             ]
             if args.dry_run_max_cases is not None:
                 cmd.extend(["--dry-run-max-cases", str(args.dry_run_max_cases)])
-            if arch == "rh_nbnet" and ctrl == "none" and pyrostack_ready:
-                cmd.extend(["--pretrain-pyrostack-dir", str(args.pyrostack_dir)])
-                if args.firewall_json.is_file():
-                    cmd.extend(["--firewall-json", str(args.firewall_json)])
+            if arch == "rh_nbnet" and pyrostack_ready:
+                if stage_a_ckpt.is_file():
+                    cmd.extend(["--pretrain-load-ckpt", str(stage_a_ckpt)])
+                else:
+                    cmd.extend(
+                        [
+                            "--pretrain-pyrostack-dir",
+                            str(args.pyrostack_dir),
+                            "--pretrain-save-ckpt",
+                            str(stage_a_ckpt),
+                        ]
+                    )
+                    if args.firewall_json.is_file():
+                        cmd.extend(["--firewall-json", str(args.firewall_json)])
 
             header = f"\n=== LAUNCHING {arch} ctrl={ctrl} epochs={target_ep} bs={args.batch_size} iters={args.eikonal_iters} ===\n"
             sys.stdout.write(header)
@@ -154,18 +171,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         banner = "\n=== TRACK 1 GOFER VAL LEADERBOARD (vs dormant6 0.09622 / 0.10322 / 0.11450) ===\n"
         sys.stdout.write(banner)
         log_f.write(banner)
+        iou_map: dict[tuple[str, str], tuple[float, float, float]] = {}
         for arch, ctrl, rep in results:
-            bvm = rep["best_val_metrics"]
+            bvm = rep.get("best_val_tta_metrics") or rep["best_val_metrics"]
             assert isinstance(bvm, dict)
             iou = bvm["pooled_growth_iou"]
             z0 = bvm["zero_pred_active_origins"]
             thr = bvm.get("thresholds_by_horizon", bvm.get("threshold"))
+            h1, h2, h3 = float(iou["1"]), float(iou["2"]), float(iou["3"])
+            iou_map[(arch, ctrl)] = (h1, h2, h3)
             line = (
-                f"arch={arch:10s} ctrl={ctrl:8s} | +1h={iou['1']:.5f} +2h={iou['2']:.5f} "
-                f"+3h={iou['3']:.5f} | zeros={z0} | thr={thr} | beats_all={bvm['beats_dormant6_all_horizons']}\n"
+                f"arch={arch:10s} ctrl={ctrl:8s} | +1h={h1:.5f} +2h={h2:.5f} "
+                f"+3h={h3:.5f} | zeros={z0} | thr={thr} | beats_all={bvm['beats_dormant6_all_horizons']}\n"
             )
             sys.stdout.write(line)
             log_f.write(line)
+        if ("rh_nbnet", "none") in iou_map:
+            n1, n2, n3 = iou_map[("rh_nbnet", "none")]
+            for ctrl_name in ("constant", "shuffled"):
+                if ("rh_nbnet", ctrl_name) in iou_map:
+                    c1, c2, c3 = iou_map[("rh_nbnet", ctrl_name)]
+                    dline = (
+                        f"control_delta(none - {ctrl_name}): "
+                        f"+1h={n1 - c1:+.5f}, +2h={n2 - c2:+.5f}, +3h={n3 - c3:+.5f}\n"
+                    )
+                    sys.stdout.write(dline)
+                    log_f.write(dline)
         sys.stdout.flush()
         log_f.flush()
     return 0

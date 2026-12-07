@@ -102,6 +102,9 @@ def run_dudes_calibration(
     feat_np = np.asarray(features, dtype=np.float32)
     ens_np = np.asarray(member_logits, dtype=np.float32)  # [M, N, H, W]
     y_bin = np.asarray(targets, dtype=bool)
+    # Append primary single-pass ensemble member logit for 1x-latency boundary refinement
+    primary_logit = np.clip(ens_np[0:1], -20.0, 20.0).transpose(1, 0, 2, 3)
+    student_in = np.concatenate((feat_np, primary_logit), axis=1)
 
     train_idx, eval_idx, train_events, eval_events = _split_events_disjoint(event_ids)
     eval_event_ids = [str(event_ids[i]) for i in eval_idx]
@@ -128,16 +131,16 @@ def run_dudes_calibration(
     )
 
     train_ds = TensorDataset(
-        torch.from_numpy(feat_np[train_idx]),
+        torch.from_numpy(student_in[train_idx]),
         torch.from_numpy(teacher_mean_arr[train_idx]).unsqueeze(1),
         torch.from_numpy(teacher_uq_arr[train_idx]).unsqueeze(1),
         torch.from_numpy(fcer_arr[train_idx]).unsqueeze(1),
     )
-    eval_ds = TensorDataset(torch.from_numpy(feat_np[eval_idx]))
+    eval_ds = TensorDataset(torch.from_numpy(student_in[eval_idx]))
     train_loader = DataLoader(train_ds, batch_size=max(1, batch_size), shuffle=True)
     eval_loader = DataLoader(eval_ds, batch_size=max(1, batch_size * 2), shuffle=False)
 
-    student = DUDESStudentWrapper(_CompactStudentBackbone(in_ch=feat_np.shape[1])).to(device)
+    student = DUDESStudentWrapper(_CompactStudentBackbone(in_ch=student_in.shape[1])).to(device)
     criterion = DUDESDistillationLoss()
     opt = torch.optim.AdamW(student.parameters(), lr=lr, weight_decay=1e-2)
 

@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import IO, Any
+
+import torch
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -18,7 +22,10 @@ if str(ROOT) not in sys.path:
 from scripts.train_track2_wsts_utae_ar import (  # noqa: E402
     FOLD0_FREEZE_GATE_AP,
     FOLD0_PARENT_AP,
+    WSTSHDF5Dataset,
+    compute_fold_stats_and_pos_weight,
 )
+from wildfire_front.ml.wsts_12fold_protocol import official_fold_row  # noqa: E402
 
 
 def _count_h5(path: Path) -> int:
@@ -67,9 +74,32 @@ def assert_fold0_clean(hdf5_root: Path) -> int:
     return count
 
 
-def _stream_subprocess(cmd: list[str], log_handle: IO[str]) -> int:
+def _emit_line(line: str, log_handle: IO[str], lock: threading.Lock | None) -> None:
+    if lock is None:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        log_handle.write(line)
+        log_handle.flush()
+        return
+    with lock:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        log_handle.write(line)
+        log_handle.flush()
+
+
+def _stream_subprocess(
+    cmd: list[str],
+    log_handle: IO[str],
+    *,
+    lock: threading.Lock | None = None,
+    prefix: str = "",
+    extra_env: dict[str, str] | None = None,
+) -> int:
     env = os.environ.copy()
     env["PYTHONUNBUFFERED"] = "1"
+    if extra_env:
+        env.update(extra_env)
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT),
@@ -81,10 +111,7 @@ def _stream_subprocess(cmd: list[str], log_handle: IO[str]) -> int:
     )
     assert proc.stdout is not None
     for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        log_handle.write(line)
-        log_handle.flush()
+        _emit_line(f"{prefix}{line}" if prefix else line, log_handle, lock)
     return int(proc.wait())
 
 
@@ -96,6 +123,33 @@ def _default_out_root() -> Path:
     return ROOT / "outputs" / "track2_runs"
 
 
+def _prewarm_fold0_caches(hdf5_root: Path, out_root: Path) -> None:
+    fold0 = official_fold_row(0)
+    means, stds, _ = compute_fold_stats_and_pos_weight(
+        hdf5_root, fold0["train_years"], cache_dir=out_root
+    )
+    train_ds = WSTSHDF5Dataset(
+        hdf5_root,
+        fold0["train_years"],
+        means=means,
+        stds=stds,
+        is_train=True,
+        cache_dir=out_root,
+        max_cache_bytes=64_000_000,
+    )
+    train_ds.close()
+    val_ds = WSTSHDF5Dataset(
+        hdf5_root,
+        [fold0["val_year"]],
+        means=means,
+        stds=stds,
+        is_train=False,
+        cache_dir=out_root,
+        max_cache_bytes=64_000_000,
+    )
+    val_ds.close()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live-streaming Track 2 Fold-0 + Track 3 suite")
     parser.add_argument("--hdf5-root", type=Path, default=None)
@@ -105,6 +159,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--tta-views", type=int, default=4)
+    parser.add_argument("--num-gpus", type=int, default=0)
+    parser.add_argument("--num-workers", type=int, default=-1)
+    parser.add_argument("--max-cache-bytes", type=int, default=1_800_000_000)
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--force-retrain", action="store_true")
@@ -119,6 +176,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Track 2 Fold-0 verified clean: {h5_count} HDF5 files at {hdf5_root}", flush=True)
 
     args.out_root.mkdir(parents=True, exist_ok=True)
+    if not args.synthetic_smoke:
+        assert hdf5_root is not None
+        _prewarm_fold0_caches(hdf5_root, args.out_root)
+
+    effective_gpus = (
+        1
+        if args.synthetic_smoke
+        else (int(args.num_gpus) if args.num_gpus > 0 else max(1, int(torch.cuda.device_count())))
+    )
+
     log_path = args.out_root / "track2_suite.log"
     configs: tuple[tuple[str, str], ...] = (
         ("resnet18", "none"),
@@ -127,10 +194,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         ("convnext_tiny", "none"),
     )
 
-    results: list[tuple[str, str, dict[str, Any]]] = []
-    exported_npzs: list[Path] = []
-    with log_path.open("a", encoding="utf-8") as log_f:
-        for backbone, ctrl in configs:
+    log_lock = threading.Lock()
+    per_gpu_cache = min(int(args.max_cache_bytes), 1_600_000_000) if effective_gpus >= 2 else int(args.max_cache_bytes)
+
+    def _run_config_queue(
+        queue_items: Sequence[tuple[str, str]],
+        gpu_id: int | None,
+        log_f: IO[str],
+    ) -> dict[tuple[str, str], tuple[dict[str, Any], Path | None]]:
+        prefix = f"[GPU{gpu_id}] " if gpu_id is not None else ""
+        extra_env = {"CUDA_VISIBLE_DEVICES": str(gpu_id)} if gpu_id is not None else None
+        out_map: dict[tuple[str, str], tuple[dict[str, Any], Path | None]] = {}
+        for backbone, ctrl in queue_items:
             tgt_epochs = int(args.epochs if ctrl == "none" else min(args.epochs, args.control_epochs))
             out_dir = args.out_root / f"fold0_{backbone}_{ctrl}"
             rep_file = out_dir / f"REPORT_fold0_{backbone}_{ctrl}.json"
@@ -138,14 +213,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             if rep_file.is_file() and not args.force_retrain:
                 rep = json.loads(rep_file.read_text(encoding="utf-8"))
                 if len(rep.get("history", [])) >= tgt_epochs and (ctrl != "none" or val_npz.is_file()):
-                    msg = f"Skipping completed {backbone}/{ctrl} (already {len(rep['history'])} epochs)\n"
-                    sys.stdout.write(msg)
-                    sys.stdout.flush()
-                    log_f.write(msg)
-                    log_f.flush()
-                    results.append((backbone, ctrl, rep))
-                    if ctrl == "none" and val_npz.is_file():
-                        exported_npzs.append(val_npz)
+                    _emit_line(
+                        f"{prefix}Skipping completed {backbone}/{ctrl} (already {len(rep['history'])} epochs)\n",
+                        log_f,
+                        log_lock if gpu_id is not None else None,
+                    )
+                    out_map[(backbone, ctrl)] = (rep, val_npz if (ctrl == "none" and val_npz.is_file()) else None)
                     continue
 
             cmd: list[str] = [
@@ -168,6 +241,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(args.lr),
                 "--tta-views",
                 str(args.tta_views),
+                "--num-workers",
+                str(args.num_workers),
+                "--max-cache-bytes",
+                str(per_gpu_cache),
                 "--out-dir",
                 str(out_dir),
                 "--resume",
@@ -184,21 +261,48 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cmd.extend(str(y) for y in args.pretrain_years)
 
             header = (
-                f"\n=== LAUNCHING TRACK 2 {backbone} ctrl={ctrl} epochs={tgt_epochs} "
+                f"\n{prefix}=== LAUNCHING TRACK 2 {backbone} ctrl={ctrl} epochs={tgt_epochs} "
                 f"bs={args.batch_size} tta={args.tta_views} ===\n"
             )
-            sys.stdout.write(header)
-            sys.stdout.flush()
-            log_f.write(header)
-            log_f.flush()
-
-            rc = _stream_subprocess(cmd, log_f)
+            _emit_line(header, log_f, log_lock if gpu_id is not None else None)
+            rc = _stream_subprocess(
+                cmd,
+                log_f,
+                lock=log_lock if gpu_id is not None else None,
+                prefix=prefix,
+                extra_env=extra_env,
+            )
             if rc != 0:
                 raise subprocess.CalledProcessError(rc, cmd)
             rep = json.loads(rep_file.read_text(encoding="utf-8"))
+            out_map[(backbone, ctrl)] = (rep, val_npz if (ctrl == "none" and val_npz.is_file()) else None)
+        return out_map
+
+    results: list[tuple[str, str, dict[str, Any]]] = []
+    exported_npzs: list[Path] = []
+    with log_path.open("a", encoding="utf-8") as log_f:
+        merged: dict[tuple[str, str], tuple[dict[str, Any], Path | None]] = {}
+        if effective_gpus >= 2:
+            q0 = [("resnet18", "none"), ("resnet18", "constant")]
+            q1 = [("convnext_tiny", "none"), ("resnet18", "shuffled")]
+            _emit_line(
+                f"Dispatching Track 2 suite across 2 GPUs in parallel (workers={args.num_workers}, cache={per_gpu_cache})\n",
+                log_f,
+                log_lock,
+            )
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fut0 = pool.submit(_run_config_queue, q0, 0, log_f)
+                fut1 = pool.submit(_run_config_queue, q1, 1, log_f)
+                merged.update(fut0.result())
+                merged.update(fut1.result())
+        else:
+            merged.update(_run_config_queue(configs, None, log_f))
+
+        for backbone, ctrl in configs:
+            rep, npz_p = merged[(backbone, ctrl)]
             results.append((backbone, ctrl, rep))
-            if ctrl == "none" and val_npz.is_file():
-                exported_npzs.append(val_npz)
+            if npz_p is not None:
+                exported_npzs.append(npz_p)
 
         summary_lines = [
             f"\n=== TRACK 2 FOLD-0 VAL LEADERBOARD (parent={FOLD0_PARENT_AP:.6f} | freeze_gate={FOLD0_FREEZE_GATE_AP:.6f}) ===\n"
@@ -222,10 +326,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.skip_track3 and len(exported_npzs) >= 2:
             t3_dir = args.out_root / "track3_fcer_dudes"
             header3 = f"\n=== LAUNCHING TRACK 3 FCER + DUDES ON {len(exported_npzs)} FOLD-0 VAL EXPORTS ===\n"
-            sys.stdout.write(header3)
-            sys.stdout.flush()
-            log_f.write(header3)
-            log_f.flush()
+            _emit_line(header3, log_f, None)
             cmd3 = [
                 sys.executable,
                 "-u",
@@ -234,8 +335,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 *[str(p) for p in exported_npzs],
                 "--out-dir",
                 str(t3_dir),
+                "--batch-size",
+                "32",
                 "--epochs",
-                "15",
+                "20",
             ]
             rc3 = _stream_subprocess(cmd3, log_f)
             if rc3 != 0:
@@ -249,10 +352,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
         summary_text = "".join(summary_lines)
-        sys.stdout.write(summary_text)
-        sys.stdout.flush()
-        log_f.write(summary_text)
-        log_f.flush()
+        _emit_line(summary_text, log_f, None)
     return 0
 
 

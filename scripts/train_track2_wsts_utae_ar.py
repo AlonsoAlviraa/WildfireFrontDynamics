@@ -15,6 +15,7 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import sys
 import time
 from collections import OrderedDict
@@ -432,14 +433,14 @@ class WSTSHDF5Dataset(Dataset[Any]):
             return x, y
 
         af_ch = 39 if ch == 43 else -1
-        af_map = np.nan_to_num(x[:, af_ch], nan=0.0) > 0.0
+        af_any = np.greater(x[:, af_ch], 0.0).any(axis=0)
         best_score = -1.0
         best_crop: tuple[np.ndarray, np.ndarray] | None = None
         for _ in range(10):
             top = int(self.rng.integers(0, height - size + 1))
             left = int(self.rng.integers(0, width - size + 1))
             yc = y[top : top + size, left : left + size]
-            afc = af_map[:, top : top + size, left : left + size]
+            afc = af_any[top : top + size, left : left + size]
             score = float(afc.mean()) + 1000.0 * float(yc.mean())
             if score > best_score:
                 best_score = score
@@ -704,6 +705,13 @@ def _build_synthetic_datasets(seed: int = 42) -> tuple[Dataset[Any], Dataset[Any
     return _SynDS(8, seed), _SynDS(4, seed + 100)
 
 
+def _wsts_worker_init(worker_id: int) -> None:
+    info = torch.utils.data.get_worker_info()
+    if info is not None and isinstance(info.dataset, WSTSHDF5Dataset):
+        base_seed = int(info.seed % (2**31))
+        info.dataset.rng = np.random.default_rng(base_seed + worker_id * 1009)
+
+
 def _make_train_loader(
     ds: Dataset[Any],
     *,
@@ -711,6 +719,7 @@ def _make_train_loader(
     pool_fires: int,
     seed: int,
     pin_memory: bool,
+    num_workers: int = 0,
 ) -> DataLoader[Any]:
     if isinstance(ds, WSTSHDF5Dataset):
         sampler = FirePoolSampler(ds.index_map, pool_fires=pool_fires, seed=seed)
@@ -718,7 +727,9 @@ def _make_train_loader(
             ds,
             batch_size=batch_size,
             sampler=sampler,
-            num_workers=0,
+            num_workers=num_workers,
+            worker_init_fn=_wsts_worker_init if num_workers > 0 else None,
+            persistent_workers=(num_workers > 0),
             pin_memory=pin_memory,
         )
     return DataLoader(
@@ -748,6 +759,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--pretrain-epochs", type=int, default=3)
+    parser.add_argument("--num-workers", type=int, default=-1)
+    parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
     parser.add_argument("--export-val-npz", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -785,6 +798,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_amp, amp_dtype, use_scaler = _resolve_amp(device)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
+    num_w = (
+        0
+        if (os.name == "nt" or args.synthetic_smoke)
+        else (2 if args.num_workers < 0 else max(0, int(args.num_workers)))
+    )
+    train_cache_bytes = (
+        max(256_000_000, int(args.max_cache_bytes) // max(1, num_w))
+        if num_w > 0
+        else int(args.max_cache_bytes)
+    )
     if args.synthetic_smoke:
         train_ds, val_ds = _build_synthetic_datasets(args.seed)
         expected_val_year: int | None = None
@@ -804,7 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stds=stds,
             is_train=True,
             cache_dir=args.out_dir.parent,
-            max_cache_bytes=3_000_000_000,
+            max_cache_bytes=train_cache_bytes,
             seed=args.seed,
         )
         val_ds = WSTSHDF5Dataset(
@@ -819,7 +842,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         expected_val_year = int(fold["val_year"])
 
-    num_w = 0
     pin_mem = device.type == "cuda"
     train_loader = _make_train_loader(
         train_ds,
@@ -827,6 +849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pool_fires=8,
         seed=args.seed,
         pin_memory=pin_mem,
+        num_workers=num_w,
     )
     val_loader = DataLoader(
         val_ds,
@@ -980,6 +1003,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not torch.isfinite(loss_acc_t):
             raise FloatingPointError(f"Non-finite Track 2 loss at epoch {epoch}")
         mean_train_loss = float(loss_acc_t.item()) / max(1, n_b)
+        t_train_end = time.perf_counter()
+        train_sec = t_train_end - t0
 
         eval_tta = args.tta_views if (epoch == 1 or epoch % 3 == 0 or epoch >= args.epochs - 1) else 1
         raw_rep = evaluate_tiled128(
@@ -1018,6 +1043,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 model.load_state_dict(saved_state)
             assert model.training is True
 
+        eval_sec = time.perf_counter() - t_train_end
         row = {
             "epoch": epoch,
             "train_loss": mean_train_loss,
@@ -1025,13 +1051,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             "raw_val_ap": raw_ap,
             "selected_source": cand_source,
             "area_calibrated": cand_rep["area_calibrated"],
+            "train_sec": round(train_sec, 2),
+            "eval_sec": round(eval_sec, 2),
             "elapsed_sec": round(time.perf_counter() - t0, 2),
         }
         history.append(row)
         print(
             f"[Track2 fold={args.fold_id} {args.backbone} ctrl={args.control_mode}] "
             f"ep={epoch}/{args.epochs} src={cand_source} loss={row['train_loss']:.4f} val_ap={cand_ap:.5f} "
-            f"f1@tau*={cand_rep['area_calibrated']['val_f1']:.4f} ratio={cand_rep['area_calibrated']['area_ratio']:.2f}",
+            f"f1@tau*={cand_rep['area_calibrated']['val_f1']:.4f} ratio={cand_rep['area_calibrated']['area_ratio']:.2f} "
+            f"train_s={train_sec:.0f}s eval_s={eval_sec:.0f}s",
             flush=True,
         )
 
