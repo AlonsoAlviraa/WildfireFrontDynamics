@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 from pathlib import Path
 
 import h5py
@@ -12,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, SequentialSampler
 
 from scripts.train_track2_wsts_utae_ar import (
+    WSTSHDF5Dataset,
     _resolve_year_dir,
     compute_fold_stats,
     compute_fold_stats_and_pos_weight,
@@ -142,6 +144,15 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
     assert (cache_root / ".wsts_fold_stats_2018.json").is_file()
     assert not (tmp_path / "ro_input" / ".wsts_fold_stats_2018.json").exists()
     assert means.shape == (23,) and stds.shape == (23,) and pos_w >= 1.0
+
+    ds_h5 = WSTSHDF5Dataset(tmp_path / "ro_input", [2018], means=means, stds=stds, is_train=True, seed=1)
+    assert len(ds_h5) == 1
+    _ = ds_h5[0]
+    ds_reloaded = pickle.loads(pickle.dumps(ds_h5))
+    assert len(ds_reloaded) == 1
+    _ = ds_reloaded[0]
+    ds_h5.close()
+    ds_reloaded.close()
 
     class _OddDS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
         def __len__(self) -> int:

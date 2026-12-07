@@ -18,6 +18,7 @@ import math
 import os
 import sys
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -58,11 +59,12 @@ SOTA_12FOLD_TARGET_AP = 0.478
 
 
 def _resolve_amp(device: torch.device) -> tuple[bool, torch.dtype, bool]:
-    """Return (amp_enabled, autocast_dtype, use_grad_scaler) for CUDA bf16 vs fp16 (T4/P100)."""
+    """Return (amp_enabled, autocast_dtype, use_grad_scaler) requiring Ampere+ SM>=8 for hardware bf16."""
     if device.type != "cuda":
         return False, torch.float32, False
-    bf16_ok = bool(torch.cuda.is_bf16_supported())
-    return True, (torch.bfloat16 if bf16_ok else torch.float16), (not bf16_ok)
+    major, _ = torch.cuda.get_device_capability(device)
+    bf16_hw = bool(major >= 8 and torch.cuda.is_bf16_supported())
+    return True, (torch.bfloat16 if bf16_hw else torch.float16), (not bf16_hw)
 
 
 def _resolve_year_dir(hdf5_root: Path, year: int) -> Path:
@@ -260,6 +262,8 @@ class WSTSHDF5Dataset(Dataset[Any]):
         self.augment_d4 = augment_d4 and is_train
         self.return_event_meta = return_event_meta
         self.rng = np.random.default_rng(seed)
+        self._h5_handles: OrderedDict[Path, h5py.File] = OrderedDict()
+        self._max_open_handles = 32
 
         self.index_map: list[tuple[int, str, Path, int]] = []
         for year in self.years:
@@ -273,6 +277,34 @@ class WSTSHDF5Dataset(Dataset[Any]):
         if not self.index_map:
             raise RuntimeError(f"No valid WSTS samples found for years={self.years} in {hdf5_root}")
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state["_h5_handles"] = OrderedDict()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._h5_handles = OrderedDict()
+
+    def _open_h5(self, fp: Path) -> h5py.File:
+        handle = self._h5_handles.get(fp)
+        if handle is not None:
+            self._h5_handles.move_to_end(fp)
+            return handle
+        handle = h5py.File(fp, "r")
+        self._h5_handles[fp] = handle
+        while len(self._h5_handles) > self._max_open_handles:
+            _, evicted = self._h5_handles.popitem(last=False)
+            with contextlib.suppress(Exception):
+                evicted.close()
+        return handle
+
+    def close(self) -> None:
+        while self._h5_handles:
+            _, handle = self._h5_handles.popitem(last=False)
+            with contextlib.suppress(Exception):
+                handle.close()
+
     def find_image_index_from_dataset_index(self, index: int) -> tuple[int, str, int]:
         year, name, _, local_idx = self.index_map[index]
         return year, name, local_idx
@@ -282,8 +314,8 @@ class WSTSHDF5Dataset(Dataset[Any]):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
         _, _, fp, local_idx = self.index_map[index]
-        with h5py.File(fp, "r") as f:
-            imgs = np.asarray(f["data"][local_idx : local_idx + self.history_steps + 1])
+        f = self._open_h5(fp)
+        imgs = np.asarray(f["data"][local_idx : local_idx + self.history_steps + 1])
 
         raw_x = imgs[:-1]  # [T, C, H, W]
         y_raw = imgs[-1, -1]
@@ -671,6 +703,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         shuffle=True,
         num_workers=num_w,
         pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_w > 0),
     )
     val_loader = DataLoader(
         val_ds,
@@ -708,6 +741,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             shuffle=True,
             num_workers=num_w,
             pin_memory=(device.type == "cuda"),
+            persistent_workers=(num_w > 0),
         )
         pt_opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
         for p_ep in range(1, args.pretrain_epochs + 1):
@@ -763,6 +797,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         history = list(ckpt.get("history", []))
         print(f"[Track2 Resume] Resuming fold={args.fold_id} {args.backbone}/{args.control_mode} from epoch {start_epoch}", flush=True)
 
+    print(
+        f"[Track2 Init] fold={args.fold_id} {args.backbone}/{args.control_mode} "
+        f"train_samples={len(cast(Any, train_ds))} val_samples={len(cast(Any, val_ds))} "
+        f"amp_dtype={amp_dtype} scaler={use_scaler} workers={num_w}",
+        flush=True,
+    )
     for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.perf_counter()
         model.train()
@@ -800,6 +840,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema.update(model)
             loss_acc_t = loss_acc_t + loss.detach()
             n_b += 1
+            if epoch == 1 and b_idx > 0 and b_idx % 200 == 0:
+                print(
+                    f"[Track2 fold={args.fold_id} {args.backbone}] ep=1 "
+                    f"batch={b_idx}/{len(train_loader)} elapsed={time.perf_counter() - t0:.1f}s",
+                    flush=True,
+                )
 
         if not torch.isfinite(loss_acc_t):
             raise FloatingPointError(f"Non-finite Track 2 loss at epoch {epoch}")
