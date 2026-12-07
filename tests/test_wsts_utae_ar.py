@@ -302,16 +302,33 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
     y2020 = tmp_path / "h5" / "2020"
     y2020.mkdir(parents=True)
     with h5py.File(y2020 / "ev_01.hdf5", "w") as f:
-        arr = rng.normal(0.0, 1.0, size=(7, 23, 64, 64)).astype(np.float32)
+        arr = rng.normal(0.0, 1.0, size=(7, 23, 140, 150)).astype(np.float32)
         arr[:, 16] = 4.0
         arr[:, [7, 13, 19]] = 45.0
         arr[:, -1] = 0.0
-        arr[:, -1, 20:32, 20:32] = 100.0
+        arr[:, -1, 40:60, 50:70] = 100.0
         f.create_dataset("data", data=arr)
 
     mmap_dir = stage_fold_to_fp16_mmap(tmp_path / "h5", [2020], tmp_path / "mmap", max_workers=2)
     assert (mmap_dir / "2020" / ".DONE").is_file()
     assert (mmap_dir / "2020" / "ev_01.npy").is_file()
+
+    ds_mm_train = WSTSHDF5Dataset(
+        tmp_path / "h5",
+        [2020],
+        means=means,
+        stds=stds,
+        is_train=True,
+        crop_size=128,
+        mmap_dir=mmap_dir,
+        return_raw_23=True,
+        cache_dir=tmp_path / "cache",
+        seed=5,
+    )
+    xt_raw, yt_crop, ts_raw = ds_mm_train[0]
+    assert xt_raw.dtype == torch.float16 and xt_raw.shape == (5, 23, 128, 128)
+    assert yt_crop.shape == (128, 128) and ts_raw.shape == (1, 128, 128)
+    ds_mm_train.close()
 
     ds_mm = WSTSHDF5Dataset(
         tmp_path / "h5",
@@ -324,18 +341,38 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
         cache_dir=tmp_path / "cache",
     )
     x0, y0 = ds_mm[0]
-    assert x0.shape == (5, 23, 64, 64) and y0.shape == (64, 64)
+    assert x0.dtype == torch.float16 and x0.shape == (5, 23, 140, 150) and y0.shape == (140, 150)
 
     loader = DataLoader(ds_mm, batch_size=1, sampler=SequentialSampler(ds_mm))
     m1 = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False))
     m2 = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False))
+    from scripts.train_track2_wsts_utae_ar import _iter_tiled_scene_logits
+
+    tile_preds = _iter_tiled_scene_logits(
+        m1.eval(),
+        x0.unsqueeze(0),
+        torch.device("cpu"),
+        tile_size=128,
+        tta_views=1,
+        tile_batch_size=2,
+        means_t=torch.from_numpy(means),
+        stds_t=torch.from_numpy(stds),
+    )
+    assert [(top, left, vh, vw) for top, left, vh, vw, _ in tile_preds] == [
+        (0, 0, 128, 128),
+        (0, 128, 128, 22),
+        (128, 0, 12, 128),
+        (128, 128, 12, 22),
+    ]
+    assert all(np.all(np.isfinite(lg)) for _, _, _, _, lg in tile_preds)
+
     out_npz = tmp_path / "raw23_export.npz"
     rep = evaluate_tiled128(
         m1,
         loader,
         torch.device("cpu"),
         expected_year=2020,
-        tile_size=64,
+        tile_size=128,
         tta_views=1,
         tile_batch_size=4,
         export_npz_path=out_npz,
@@ -348,7 +385,7 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
         loader,
         torch.device("cpu"),
         expected_year=2020,
-        tile_size=64,
+        tile_size=128,
         tta_views=1,
         tile_batch_size=4,
         means=means,

@@ -467,19 +467,26 @@ class WSTSHDF5Dataset(Dataset[Any]):
         self._mmap_cache = OrderedDict()
         self._cache_bytes = 0
 
+    def _get_mmap(self, year: int, fp: Path) -> np.ndarray | None:
+        if self.mmap_dir is None:
+            return None
+        npy_path = self.mmap_dir / str(year) / f"{fp.stem}.npy"
+        if not npy_path.is_file():
+            return None
+        mm = self._mmap_cache.get(npy_path)
+        if mm is None:
+            mm = np.load(npy_path, mmap_mode="r")
+            self._mmap_cache[npy_path] = mm
+            while len(self._mmap_cache) > 128:
+                self._mmap_cache.popitem(last=False)
+        else:
+            self._mmap_cache.move_to_end(npy_path)
+        return mm
+
     def _get_fire_slice(self, year: int, fp: Path, start: int, end: int) -> np.ndarray:
-        if self.mmap_dir is not None:
-            npy_path = self.mmap_dir / str(year) / f"{fp.stem}.npy"
-            if npy_path.is_file():
-                mm = self._mmap_cache.get(npy_path)
-                if mm is None:
-                    mm = np.load(npy_path, mmap_mode="r")
-                    self._mmap_cache[npy_path] = mm
-                    while len(self._mmap_cache) > 128:
-                        self._mmap_cache.popitem(last=False)
-                else:
-                    self._mmap_cache.move_to_end(npy_path)
-                return np.asarray(mm[start:end], dtype=np.float32)
+        mm = self._get_mmap(year, fp)
+        if mm is not None:
+            return np.asarray(mm[start:end], dtype=np.float32)
         return self._get_fire_array(fp)[start:end]
 
     def _get_fire_array(self, fp: Path) -> np.ndarray:
@@ -510,7 +517,62 @@ class WSTSHDF5Dataset(Dataset[Any]):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
         year, _, fp, local_idx = self.index_map[index]
-        imgs = self._get_fire_slice(year, fp, local_idx, local_idx + self.history_steps + 1)
+        start, end = local_idx, local_idx + self.history_steps + 1
+        if self.return_raw_23:
+            mm = self._get_mmap(year, fp)
+            if mm is not None:
+                if self.is_train:
+                    _, _, height, width = mm.shape
+                    size = self.crop_size
+                    if height < size or width < size:
+                        raw_x = np.array(mm[start : end - 1], dtype=np.float16, copy=True)
+                        y = (
+                            np.nan_to_num(np.asarray(mm[end - 1, -1], dtype=np.float32), nan=0.0)
+                            > 0.0
+                        ).astype(np.float32)
+                        raw_crop, y_crop = self._fire_offset_crop(raw_x, y, size)
+                    else:
+                        af_slice = np.asarray(mm[start:end, -1], dtype=np.float32)
+                        y_full = (np.nan_to_num(af_slice[-1], nan=0.0) > 0.0).astype(np.float32)
+                        af_any = cast(
+                            np.ndarray,
+                            np.any(np.nan_to_num(af_slice[:-1], nan=0.0) > 0.0, axis=0),
+                        )
+                        if height == size and width == size:
+                            top, left = 0, 0
+                        else:
+                            best_score = -1.0
+                            top, left = 0, 0
+                            for _ in range(10):
+                                t_cand = int(self.rng.integers(0, height - size + 1))
+                                l_cand = int(self.rng.integers(0, width - size + 1))
+                                score = float(
+                                    af_any[t_cand : t_cand + size, l_cand : l_cand + size].mean()
+                                ) + 1000.0 * float(
+                                    y_full[t_cand : t_cand + size, l_cand : l_cand + size].mean()
+                                )
+                                if score > best_score:
+                                    best_score = score
+                                    top, left = t_cand, l_cand
+                        raw_crop = np.array(
+                            mm[start : end - 1, :, top : top + size, left : left + size],
+                            dtype=np.float16,
+                            copy=True,
+                        )
+                        y_crop = y_full[top : top + size, left : left + size].copy()
+                    tsdf_raw = torch.from_numpy(_binary_tsdf(y_crop > 0.5)).unsqueeze(0)
+                    return (
+                        torch.from_numpy(raw_crop),
+                        torch.from_numpy(y_crop),
+                        tsdf_raw,
+                    )
+                raw_x = np.array(mm[start : end - 1], dtype=np.float16, copy=True)
+                y = (
+                    np.nan_to_num(np.asarray(mm[end - 1, -1], dtype=np.float32), nan=0.0) > 0.0
+                ).astype(np.float32)
+                return torch.from_numpy(raw_x), torch.from_numpy(y)
+
+        imgs = self._get_fire_slice(year, fp, start, end)
 
         raw_x = imgs[:-1]  # [T, C, H, W]
         y_raw = imgs[-1, -1]
@@ -586,20 +648,11 @@ def _iter_tiled_scene_logits(
 ) -> list[tuple[int, int, int, int, np.ndarray]]:
     """Infer all non-overlapping `tile_size` tiles of [1, T, C, H, W] in batched GPU chunks."""
     _, steps, ch, height, width = inputs.shape
-    coords: list[tuple[int, int, int, int]] = []
-    padded_tiles: list[torch.Tensor] = []
-    for top in range(0, height, tile_size):
-        for left in range(0, width, tile_size):
-            vh = min(tile_size, height - top)
-            vw = min(tile_size, width - left)
-            tile = inputs[0, :, :, top : top + vh, left : left + vw]
-            if vh < tile_size or vw < tile_size:
-                padded = torch.zeros((steps, ch, tile_size, tile_size), dtype=tile.dtype)
-                padded[:, :, :vh, :vw] = tile
-                tile = padded
-            coords.append((top, left, vh, vw))
-            padded_tiles.append(tile)
-
+    coords = [
+        (top, left, min(tile_size, height - top), min(tile_size, width - left))
+        for top in range(0, height, tile_size)
+        for left in range(0, width, tile_size)
+    ]
     if not coords:
         return []
 
@@ -610,11 +663,21 @@ def _iter_tiled_scene_logits(
 
     use_amp, amp_dtype, _ = _resolve_amp(device)
     tile_bs = max(1, int(tile_batch_size))
-    stacked = torch.stack(padded_tiles, dim=0)  # [N_tiles, T, C, tile_size, tile_size]
+    scene = inputs[0].to(device, non_blocking=True)
+    pad_h = (tile_size - height % tile_size) % tile_size
+    pad_w = (tile_size - width % tile_size) % tile_size
+    scene_pad = functional.pad(scene, (0, pad_w, 0, pad_h)) if (pad_h > 0 or pad_w > 0) else scene
+    ny = (height + pad_h) // tile_size
+    nx = (width + pad_w) // tile_size
+    tiles_gpu = (
+        scene_pad.reshape(steps, ch, ny, tile_size, nx, tile_size)
+        .permute(2, 4, 0, 1, 3, 5)
+        .reshape(ny * nx, steps, ch, tile_size, tile_size)
+    )
     results: list[tuple[int, int, int, int, np.ndarray]] = []
     for start in range(0, len(coords), tile_bs):
-        batch_tiles = stacked[start : start + tile_bs].to(device, non_blocking=True)
-        if batch_tiles.shape[2] == 23:
+        batch_tiles = tiles_gpu[start : start + tile_bs].contiguous()
+        if ch == 23:
             if means_t is None or stds_t is None:
                 raise ValueError("means_t and stds_t are required when evaluating raw 23-channel scenes")
             batch_tiles = expand_wsts_23_to_43_torch(batch_tiles, means_t, stds_t)
@@ -1357,8 +1420,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_sec = t_train_end - t0
 
         eval_every = max(1, int(args.eval_every))
-        do_ema = (epoch >= args.epochs - 1) or (args.epochs >= 6 and epoch == (args.epochs // 2))
-        do_eval = (epoch == 1 or epoch % eval_every == 0 or do_ema or epoch >= args.epochs - 1)
+        do_eval = epoch == 1 or epoch % eval_every == 0 or epoch == args.epochs
+        do_ema = do_eval and (epoch == args.epochs or (args.epochs >= 6 and epoch >= (args.epochs * 2) // 3))
 
         if do_eval:
             raw_rep = evaluate_tiled128(
