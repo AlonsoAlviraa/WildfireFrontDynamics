@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, Dataset, SequentialSampler
 from scripts.train_track2_wsts_utae_ar import (
     FirePoolSampler,
     WSTSHDF5Dataset,
+    _resolve_amp,
     _resolve_year_dir,
     compute_fold_stats,
     compute_fold_stats_and_pos_weight,
@@ -393,3 +394,18 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
     )
     assert np.isfinite(float(ens_rep["micro_average_precision"]))
     ds_mm.close()
+
+
+def test_resolve_amp_convnext_fp32_on_turing_and_bf16_on_ampere(monkeypatch: pytest.MonkeyPatch) -> None:
+    cuda_dev = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 5))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: False)
+    assert _resolve_amp(cuda_dev, "convnext_tiny") == (False, torch.float32, False)
+    assert _resolve_amp(cuda_dev, "eva02_tiny_patch14_224") == (False, torch.float32, False)
+    assert _resolve_amp(cuda_dev, "resnet18") == (True, torch.float16, True)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (8, 9))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    assert _resolve_amp(cuda_dev, "convnext_tiny") == (True, torch.bfloat16, False)
+    assert _resolve_amp(cuda_dev, "resnet18") == (True, torch.bfloat16, False)
+    assert _resolve_amp(torch.device("cpu"), "convnext_tiny") == (False, torch.float32, False)

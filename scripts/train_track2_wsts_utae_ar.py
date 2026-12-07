@@ -59,13 +59,18 @@ FOLD0_FREEZE_GATE_AP = 0.455217
 SOTA_12FOLD_TARGET_AP = 0.478
 
 
-def _resolve_amp(device: torch.device) -> tuple[bool, torch.dtype, bool]:
-    """Return (amp_enabled, autocast_dtype, use_grad_scaler) requiring Ampere+ SM>=8 for hardware bf16."""
+def _resolve_amp(device: torch.device, backbone: str = "") -> tuple[bool, torch.dtype, bool]:
+    """Return (amp_enabled, autocast_dtype, use_grad_scaler), keeping ConvNeXt/ViT in fp32 on Turing SM<8."""
     if device.type != "cuda":
         return False, torch.float32, False
     major, _ = torch.cuda.get_device_capability(device)
     bf16_hw = bool(major >= 8 and torch.cuda.is_bf16_supported())
-    return True, (torch.bfloat16 if bf16_hw else torch.float16), (not bf16_hw)
+    if bf16_hw:
+        return True, torch.bfloat16, False
+    bb_low = backbone.lower()
+    if any(tok in bb_low for tok in ("convnext", "swin", "eva", "vit")):
+        return False, torch.float32, False
+    return True, torch.float16, True
 
 
 def _resolve_year_dir(hdf5_root: Path, year: int) -> Path:
@@ -661,7 +666,8 @@ def _iter_tiled_scene_logits(
         assert isinstance(out, torch.Tensor)
         return out
 
-    use_amp, amp_dtype, _ = _resolve_amp(device)
+    bb_name = str(getattr(getattr(model, "spec", None), "backbone_name", ""))
+    use_amp, amp_dtype, _ = _resolve_amp(device, bb_name)
     tile_bs = max(1, int(tile_batch_size))
     scene = inputs[0].to(device, non_blocking=True)
     pad_h = (tile_size - height % tile_size) % tile_size
@@ -1156,14 +1162,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    use_amp, amp_dtype, use_scaler = _resolve_amp(device)
+    use_amp, amp_dtype, use_scaler = _resolve_amp(device, args.backbone)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     use_mmap = args.mmap_dir is not None and not args.synthetic_smoke
     num_w = (
         0
-        if (os.name == "nt" or args.synthetic_smoke or use_mmap)
-        else (2 if args.num_workers < 0 else max(0, int(args.num_workers)))
+        if (os.name == "nt" or args.synthetic_smoke)
+        else (
+            0
+            if (args.num_workers < 0 and use_mmap)
+            else (2 if args.num_workers < 0 else max(0, int(args.num_workers)))
+        )
     )
     train_cache_bytes = (
         max(256_000_000, int(args.max_cache_bytes) // max(1, num_w))
@@ -1344,6 +1354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.train()
         loss_acc_t = torch.zeros((), device=device)
         n_b = 0
+        consecutive_nonfinite = 0
         for b_idx, batch in enumerate(train_loader):
             xb = batch[0].to(device, non_blocking=True)
             yb = batch[1].to(device, non_blocking=True)
@@ -1397,13 +1408,28 @@ def main(argv: Sequence[str] | None = None) -> int:
                     tsdf_pred=out["tsdf"],
                     tsdf_target=tsdf_tgt,
                 )
+            if not torch.isfinite(loss):
+                optimizer.zero_grad(set_to_none=True)
+                consecutive_nonfinite += 1
+                print(
+                    f"[Track2 Warn] Non-finite batch loss at ep={epoch} batch={b_idx} "
+                    f"({consecutive_nonfinite}/5); skipping step",
+                    flush=True,
+                )
+                if consecutive_nonfinite >= 5:
+                    raise FloatingPointError(f"Non-finite Track 2 loss at epoch {epoch}")
+                continue
+            consecutive_nonfinite = 0
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            prev_scale = scaler.get_scale() if use_scaler else 1.0
             scaler.step(optimizer)
             scaler.update()
-            scheduler.step()
-            ema.update(model)
+            step_skipped = bool(use_scaler and (scaler.get_scale() < prev_scale))
+            if not step_skipped:
+                scheduler.step()
+                ema.update(model)
             loss_acc_t = loss_acc_t + loss.detach()
             n_b += 1
             if epoch == 1 and b_idx in (50, 200, 400):
@@ -1413,7 +1439,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     flush=True,
                 )
 
-        if not torch.isfinite(loss_acc_t):
+        if n_b == 0 or not torch.isfinite(loss_acc_t):
             raise FloatingPointError(f"Non-finite Track 2 loss at epoch {epoch}")
         mean_train_loss = float(loss_acc_t.item()) / max(1, n_b)
         t_train_end = time.perf_counter()
