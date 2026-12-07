@@ -71,11 +71,116 @@ class WSTSUTAEARSpec:
     decoder_base_channels: int = 32
     rollout_steps: int = 1
     use_shearlet: bool = True
-    use_physics_attention: bool = True
-    drop_path_rate: float = 0.15
-    bottleneck_dropout: float = 0.10
-    input_noise_std: float = 0.03
+    use_physics_attention: bool = False
+    use_advection: bool = False
+    use_reliability_gate: bool = True
+    full_res_env_channels: int = 24
+    feature_subset: str = "all"
+    active_fire_channel: int = WSTS_ACTIVE_FIRE_CHANNEL
+    active_fire_cont_channel: int | None = 38
+    wind_obs_channels: tuple[int, int, int] | None = (
+        WSTS_WIND_SPEED_CH,
+        WSTS_WIND_SINE_CH,
+        WSTS_WIND_COSINE_CH,
+    )
+    wind_fc_channels: tuple[int, int, int] | None = (
+        WSTS_FORECAST_WIND_SPEED_CH,
+        WSTS_FORECAST_WIND_SINE_CH,
+        WSTS_FORECAST_WIND_COSINE_CH,
+    )
+    slope_channels: tuple[int, int, int] | None = (
+        WSTS_SLOPE_CH,
+        WSTS_ASPECT_SINE_CH,
+        WSTS_ASPECT_COSINE_CH,
+    )
+    drop_path_rate: float = 0.05
+    bottleneck_dropout: float = 0.05
+    input_noise_std: float = 0.0
     control_mode: ControlMode = "none"
+
+
+WSTS_FEATURE_SUBSETS: dict[str, dict[str, Any]] = {
+    "all": {
+        "indices": tuple(range(43)),
+        "input_channels": 43,
+        "active_fire_channel": 39,
+        "active_fire_cont_channel": 38,
+        "vector_pairs": ((7, 40), (13, 41), (35, 42)),
+        "wind_obs_channels": (6, 7, 40),
+        "wind_fc_channels": (34, 35, 42),
+        "slope_channels": (12, 13, 41),
+    },
+    "veg": {
+        "indices": (0, 1, 2, 3, 4, 38, 39),
+        "input_channels": 7,
+        "active_fire_channel": 6,
+        "active_fire_cont_channel": 5,
+        "vector_pairs": (),
+        "wind_obs_channels": None,
+        "wind_fc_channels": None,
+        "slope_channels": None,
+    },
+    "veg_topo": {
+        "indices": (0, 1, 2, 3, 4, 10, 12, 13, 14, 38, 39, 41),
+        "input_channels": 12,
+        "active_fire_channel": 10,
+        "active_fire_cont_channel": 9,
+        "vector_pairs": ((7, 11),),
+        "wind_obs_channels": None,
+        "wind_fc_channels": None,
+        "slope_channels": (6, 7, 11),
+    },
+}
+
+
+def spec_for_wsts_subset(feature_subset: str = "all", **overrides: Any) -> WSTSUTAEARSpec:
+    """Build a `WSTSUTAEARSpec` cleanly configured for `'all'`, `'veg'`, or `'veg_topo'`."""
+    if feature_subset not in WSTS_FEATURE_SUBSETS:
+        raise ValueError(
+            f"Unsupported feature_subset={feature_subset!r}; expected one of {tuple(WSTS_FEATURE_SUBSETS)}"
+        )
+    cfg = WSTS_FEATURE_SUBSETS[feature_subset]
+    params: dict[str, Any] = {
+        "feature_subset": feature_subset,
+        "input_channels": cfg["input_channels"],
+        "active_fire_channel": cfg["active_fire_channel"],
+        "active_fire_cont_channel": cfg["active_fire_cont_channel"],
+        "wind_obs_channels": cfg["wind_obs_channels"],
+        "wind_fc_channels": cfg["wind_fc_channels"],
+        "slope_channels": cfg["slope_channels"],
+    }
+    params.update(overrides)
+    return WSTSUTAEARSpec(**params)
+
+
+class _FeatureReliabilityGate(nn.Module):
+    """FP32-safe per-event reliability gate initialized to exact identity (2 * sigmoid(0) = 1)."""
+
+    def __init__(self, history_steps: int, input_channels: int) -> None:
+        super().__init__()
+        self.history_steps = history_steps
+        self.input_channels = input_channels
+        summary_ch = 2 * history_steps * input_channels
+        hidden_ch = max(64, 2 * input_channels)
+        self.predictor = nn.Sequential(
+            nn.Linear(summary_ch, hidden_ch),
+            nn.SiLU(inplace=True),
+            nn.Linear(hidden_ch, input_channels),
+        )
+        last = self.predictor[-1]
+        assert isinstance(last, nn.Linear)
+        nn.init.zeros_(last.weight)
+        if last.bias is not None:
+            nn.init.zeros_(last.bias)
+
+    def forward(self, observations: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast(observations.device.type, enabled=False):
+            obs_f = observations.float()
+            spatial_mean = obs_f.mean(dim=(-2, -1))
+            spatial_std = obs_f.var(dim=(-2, -1), unbiased=False).clamp_min(1e-6).sqrt()
+            summary = torch.cat((spatial_mean, spatial_std), dim=2).flatten(start_dim=1)
+            reliability = 2.0 * torch.sigmoid(self.predictor(summary))
+        return observations * reliability.to(dtype=observations.dtype)[:, None, :, None, None]
 
 
 class RelativeLTAE2d(nn.Module):
@@ -177,17 +282,37 @@ class PhysicsGatedUTAEAR(nn.Module):
         super().__init__()
         self.spec = spec
         c_fire = spec.decoder_base_channels // 2
-        # Crisp active-fire modality stem: ch39, temporal deltas, + upwind/upslope advected masks -> C_fire
+        fire_in_ch = 5 if spec.use_advection else 3
+        # Crisp active-fire modality stem: ch39, temporal deltas (+ optional gated advection) -> C_fire
         self.fire_stem = nn.Sequential(
-            nn.Conv2d(5, c_fire, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(fire_in_ch, c_fire, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_group_count(c_fire), c_fire),
             nn.SiLU(inplace=True),
             nn.Conv2d(c_fire, c_fire, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_group_count(c_fire), c_fire),
             nn.SiLU(inplace=True),
         )
+        c_env = max(0, int(spec.full_res_env_channels))
+        self.env_stem: nn.Module | None = (
+            nn.Sequential(
+                nn.Conv2d(spec.input_channels, c_env, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(_group_count(c_env), c_env),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(c_env, c_env, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(_group_count(c_env), c_env),
+                nn.SiLU(inplace=True),
+            )
+            if c_env > 0
+            else None
+        )
+        self.reliability_gate: _FeatureReliabilityGate | None = (
+            _FeatureReliabilityGate(spec.history_steps, spec.input_channels)
+            if spec.use_reliability_gate
+            else None
+        )
         self.adv_wind_raw = nn.Parameter(torch.tensor(0.5))
         self.adv_slope_raw = nn.Parameter(torch.tensor(0.2))
+        self.adv_gate = nn.Parameter(torch.zeros(1))
 
         encoder_mod, self.pretrained_loaded = self._build_timm_backbone(
             spec.backbone_name,
@@ -206,7 +331,15 @@ class PhysicsGatedUTAEAR(nn.Module):
         reductions = list(encoder_mod.feature_info.reduction())
         self.physics_stage = 1 if (len(reductions) > 1 and int(reductions[0]) < 4) else 0
 
-        excluded_noise = set(range(16, 33)) | {7, 13, 35, 38, 39, 40, 41, 42}
+        excluded_noise: set[int] = {int(spec.active_fire_channel)}
+        if spec.active_fire_cont_channel is not None:
+            excluded_noise.add(int(spec.active_fire_cont_channel))
+        if spec.input_channels == 43:
+            excluded_noise |= set(range(16, 33))
+        for triple in (spec.wind_obs_channels, spec.wind_fc_channels, spec.slope_channels):
+            if triple is not None:
+                excluded_noise.add(int(triple[1]))
+                excluded_noise.add(int(triple[2]))
         cont_mask = torch.tensor(
             [ch_i not in excluded_noise for ch_i in range(spec.input_channels)],
             dtype=torch.bool,
@@ -267,7 +400,13 @@ class PhysicsGatedUTAEAR(nn.Module):
             self.dec2 = _DecoderStage(c_dec3, s1, c_dec2, use_shearlet=False)
             self.dec1 = _DecoderStage(c_dec2, s0, spec.decoder_base_channels, use_shearlet=False)
         self.full_refine = nn.Sequential(
-            nn.Conv2d(spec.decoder_base_channels + c_fire, spec.decoder_base_channels, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(
+                spec.decoder_base_channels + c_fire + c_env,
+                spec.decoder_base_channels,
+                kernel_size=3,
+                padding=1,
+                bias=False,
+            ),
             nn.GroupNorm(_group_count(spec.decoder_base_channels), spec.decoder_base_channels),
             nn.SiLU(inplace=True),
         )
@@ -362,21 +501,27 @@ class PhysicsGatedUTAEAR(nn.Module):
         control_seed: int,
     ) -> tuple[torch.Tensor, torch.Tensor, list[torch.Tensor]]:
         batch, steps, channels, height, width = observations.shape
-        if self.spec.control_mode != "none":
-            dir_chs = [c for c in (7, 40, 13, 41, 35, 42) if c < channels]
-            if dir_chs:
-                obs_in = observations.clone()
-                dir_block = obs_in[:, :, dir_chs].reshape(
-                    batch, steps * len(dir_chs), height, width
-                )
-                ctrl_block = apply_physics_control(
-                    dir_block, self.spec.control_mode, seed=control_seed + 7
-                ).reshape(batch, steps, len(dir_chs), height, width)
-                obs_in[:, :, dir_chs] = ctrl_block
-            else:
-                obs_in = observations
+        dir_chs_set: set[int] = set()
+        for triple in (self.spec.wind_obs_channels, self.spec.wind_fc_channels, self.spec.slope_channels):
+            if triple is not None:
+                for idx_c in triple[1:]:
+                    if 0 <= int(idx_c) < channels:
+                        dir_chs_set.add(int(idx_c))
+        dir_chs = sorted(dir_chs_set)
+        if self.spec.control_mode != "none" and dir_chs:
+            obs_in = observations.clone()
+            dir_block = obs_in[:, :, dir_chs].reshape(
+                batch, steps * len(dir_chs), height, width
+            )
+            ctrl_block = apply_physics_control(
+                dir_block, self.spec.control_mode, seed=control_seed + 7
+            ).reshape(batch, steps, len(dir_chs), height, width)
+            obs_in[:, :, dir_chs] = ctrl_block
         else:
             obs_in = observations
+
+        if self.reliability_gate is not None:
+            obs_in = self.reliability_gate(obs_in)
 
         if self.training and self.spec.input_noise_std > 0.0:
             cont_mask = self.cont_noise_mask
@@ -384,42 +529,60 @@ class PhysicsGatedUTAEAR(nn.Module):
             noise = torch.randn_like(obs_in) * self.spec.input_noise_std
             obs_in = torch.where(cont_mask, obs_in + noise, obs_in)
 
+        af_ch = int(self.spec.active_fire_channel)
         last_frame = obs_in[:, -1]
-        fire_cur = last_frame[:, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
-        fire_prev = (
-            obs_in[:, -2, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
-            if steps >= 2
-            else fire_cur
-        )
-        fire_old = obs_in[:, 0, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
+        fire_cur = last_frame[:, af_ch : af_ch + 1]
+        fire_prev = obs_in[:, -2, af_ch : af_ch + 1] if steps >= 2 else fire_cur
+        fire_old = obs_in[:, 0, af_ch : af_ch + 1]
 
-        w_obs = -sincos_pairs_to_xy_vector(last_frame, WSTS_WIND_SINE_CH, WSTS_WIND_COSINE_CH)
-        w_fc = -sincos_pairs_to_xy_vector(
-            last_frame, WSTS_FORECAST_WIND_SINE_CH, WSTS_FORECAST_WIND_COSINE_CH
-        )
-        slope_up = -sincos_pairs_to_xy_vector(last_frame, WSTS_ASPECT_SINE_CH, WSTS_ASPECT_COSINE_CH)
-        w_sp_obs = torch.sigmoid(last_frame[:, WSTS_WIND_SPEED_CH : WSTS_WIND_SPEED_CH + 1])
-        w_sp_fc = torch.sigmoid(last_frame[:, WSTS_FORECAST_WIND_SPEED_CH : WSTS_FORECAST_WIND_SPEED_CH + 1])
-        s_mag = torch.sigmoid(last_frame[:, WSTS_SLOPE_CH : WSTS_SLOPE_CH + 1])
+        need_dir_vecs = bool(self.spec.use_advection or self.spec.use_physics_attention)
+        if need_dir_vecs:
+            if self.spec.wind_obs_channels is not None:
+                ws_ch, wsin_ch, wcos_ch = self.spec.wind_obs_channels
+                w_obs = -sincos_pairs_to_xy_vector(last_frame, wsin_ch, wcos_ch)
+                w_sp_obs = torch.sigmoid(last_frame[:, ws_ch : ws_ch + 1])
+                w_obs_v = w_obs * w_sp_obs
+            else:
+                w_obs_v = torch.zeros((batch, 2, height, width), device=obs_in.device, dtype=obs_in.dtype)
+            if self.spec.wind_fc_channels is not None:
+                ws_fc, wsin_fc, wcos_fc = self.spec.wind_fc_channels
+                w_fc = -sincos_pairs_to_xy_vector(last_frame, wsin_fc, wcos_fc)
+                w_sp_fc = torch.sigmoid(last_frame[:, ws_fc : ws_fc + 1])
+                w_fc_v = w_fc * w_sp_fc
+            else:
+                w_fc_v = torch.zeros_like(w_obs_v)
+            if self.spec.slope_channels is not None:
+                s_ch, asin_ch, acos_ch = self.spec.slope_channels
+                slope_up = -sincos_pairs_to_xy_vector(last_frame, asin_ch, acos_ch)
+                s_mag = torch.sigmoid(last_frame[:, s_ch : s_ch + 1])
+                s_vec_raw = slope_up * s_mag
+            else:
+                s_vec_raw = torch.zeros_like(w_obs_v)
 
-        wind_vec = apply_physics_control(
-            0.5 * (w_obs * w_sp_obs + w_fc * w_sp_fc), self.spec.control_mode, seed=control_seed
-        )
-        slope_vec = apply_physics_control(slope_up * s_mag, self.spec.control_mode, seed=control_seed + 19)
+            if self.spec.wind_obs_channels is not None and self.spec.wind_fc_channels is not None:
+                w_mix = 0.5 * (w_obs_v + w_fc_v)
+            else:
+                w_mix = w_obs_v + w_fc_v
+            wind_vec = apply_physics_control(w_mix, self.spec.control_mode, seed=control_seed)
+            slope_vec = apply_physics_control(s_vec_raw, self.spec.control_mode, seed=control_seed + 19)
+        else:
+            wind_vec = torch.zeros((batch, 2, height, width), device=obs_in.device, dtype=obs_in.dtype)
+            slope_vec = wind_vec
 
-        if self.spec.use_physics_attention:
+        if self.spec.use_advection:
             disp_px = 4.0 * torch.tanh(
                 functional.softplus(self.adv_wind_raw) * wind_vec
                 + functional.softplus(self.adv_slope_raw) * slope_vec
             )
             adv1, adv2 = self._advect_fire(fire_cur, disp_px)
+            gate = torch.tanh(self.adv_gate).to(dtype=adv1.dtype, device=adv1.device)
+            fire_feats = self.fire_stem(
+                torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old, gate * adv1, gate * adv2), dim=1)
+            )
         else:
-            adv1 = torch.zeros_like(fire_cur)
-            adv2 = adv1
-
-        fire_feats = self.fire_stem(
-            torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old, adv1, adv2), dim=1)
-        )
+            fire_feats = self.fire_stem(
+                torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old), dim=1)
+            )
 
         flat = obs_in.reshape(batch * steps, channels, height, width)
         raw_feats = self.encoder(flat)
@@ -455,7 +618,12 @@ class PhysicsGatedUTAEAR(nn.Module):
         d2 = self.dec2(d3, skips[1])
         d1 = self.dec1(d2, skips[0])
         up_full = functional.interpolate(d1, size=(height, width), mode="bilinear", align_corners=False)
-        full_feat = self.full_refine(torch.cat((up_full, fire_feats), dim=1))
+        if self.env_stem is not None:
+            env_feats = self.env_stem(last_frame)
+            full_in = torch.cat((up_full, fire_feats, env_feats), dim=1)
+        else:
+            full_in = torch.cat((up_full, fire_feats), dim=1)
+        full_feat = self.full_refine(full_in)
         logits = self.logit_head(full_feat)
         tsdf = 3.0 * torch.tanh(self.tsdf_head(full_feat))
         return logits, tsdf, [bottleneck, d1]
@@ -475,21 +643,28 @@ class PhysicsGatedUTAEAR(nn.Module):
             )
         steps_out = self.spec.rollout_steps if rollout_steps is None else int(rollout_steps)
         logits, tsdf, _ = self._encode_single(observations, control_seed=control_seed)
-        if not return_aux and steps_out == 1:
+        if not return_aux:
             return logits
 
         out: dict[str, torch.Tensor] = {"logits": logits, "tsdf": tsdf}
         if steps_out > 1:
             seq_logits = [logits]
+            seq_tsdf = [tsdf]
             cur_seq = observations
+            af_ch = int(self.spec.active_fire_channel)
+            af_cont_ch = self.spec.active_fire_cont_channel
             for _ in range(1, steps_out):
                 # Autoregressive causal mask feedback: shift window forward and insert predicted probability
                 next_frame = cur_seq[:, -1:].clone()
-                next_frame[:, 0, WSTS_ACTIVE_FIRE_CHANNEL] = torch.sigmoid(seq_logits[-1][:, 0])
+                next_frame[:, 0, af_ch] = torch.sigmoid(seq_logits[-1][:, 0])
+                if af_cont_ch is not None and 0 <= int(af_cont_ch) < next_frame.shape[2]:
+                    next_frame[:, 0, int(af_cont_ch)] = 0.0
                 cur_seq = torch.cat((cur_seq[:, 1:], next_frame), dim=1)
-                step_logits, _, _ = self._encode_single(cur_seq, control_seed=control_seed)
+                step_logits, step_tsdf, _ = self._encode_single(cur_seq, control_seed=control_seed)
                 seq_logits.append(step_logits)
+                seq_tsdf.append(step_tsdf)
             out["rollout_logits"] = torch.stack(seq_logits, dim=1)
+            out["rollout_tsdf"] = torch.stack(seq_tsdf, dim=1)
         return out
 
 
@@ -516,6 +691,35 @@ def wsts_bce_tsdf_loss(
         tgt_f = targets.float()
         pw_t = torch.tensor([float(pos_weight)], device=lg_f.device, dtype=torch.float32)
         total = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, pos_weight=pw_t)
+        if dice_weight > 0.0:
+            total = total + float(dice_weight) * soft_dice_loss(lg_f, tgt_f)
+        if tsdf_pred is not None and tsdf_target is not None and tsdf_weight > 0.0:
+            total = total + float(tsdf_weight) * functional.smooth_l1_loss(
+                tsdf_pred.float(), tsdf_target.float()
+            )
+    return total
+
+
+def wsts_clean_focal_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    alpha: float = 0.75,
+    gamma: float = 2.0,
+    dice_weight: float = 0.0,
+    tsdf_pred: torch.Tensor | None = None,
+    tsdf_target: torch.Tensor | None = None,
+    tsdf_weight: float = 0.05,
+) -> torch.Tensor:
+    """FP32-safe clean sigmoid Focal Loss (alpha=0.75, gamma=2.0) + optional Soft-Dice/TSDF."""
+    with torch.amp.autocast(logits.device.type, enabled=False):
+        lg_f = logits.float()
+        tgt_f = targets.float()
+        bce = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, reduction="none")
+        prob = torch.sigmoid(lg_f)
+        pt = prob * tgt_f + (1.0 - prob) * (1.0 - tgt_f)
+        alpha_t = torch.where(tgt_f > 0.5, float(alpha), 1.0 - float(alpha))
+        total = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(float(gamma)) * bce).mean()
         if dice_weight > 0.0:
             total = total + float(dice_weight) * soft_dice_loss(lg_f, tgt_f)
         if tsdf_pred is not None and tsdf_target is not None and tsdf_weight > 0.0:
@@ -630,9 +834,12 @@ __all__ = [
     "ModelEMA",
     "PhysicsGatedUTAEAR",
     "RelativeLTAE2d",
+    "WSTS_FEATURE_SUBSETS",
     "WSTSUTAEARSpec",
     "calibrate_temperature_and_area_threshold",
     "soft_dice_loss",
+    "spec_for_wsts_subset",
     "wsts_bce_tsdf_loss",
+    "wsts_clean_focal_loss",
     "wsts_focal_dice_tsdf_loss",
 ]

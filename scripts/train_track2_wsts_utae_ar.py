@@ -47,13 +47,33 @@ from wildfire_front.ml.wsts_circular import WSTS_DEGREE_SOURCE_CHANNELS, sine_en
 from wildfire_front.ml.wsts_event_metrics import EventAPAccumulator, ordered_event_id
 from wildfire_front.ml.wsts_recipe_contract import recipe_errors
 from wildfire_front.ml.wsts_utae_ar_physics import (
+    WSTS_FEATURE_SUBSETS,
     ModelEMA,
     PhysicsGatedUTAEAR,
-    WSTSUTAEARSpec,
     calibrate_temperature_and_area_threshold,
+    spec_for_wsts_subset,
     wsts_bce_tsdf_loss,
+    wsts_clean_focal_loss,
     wsts_focal_dice_tsdf_loss,
 )
+
+
+def vector_pairs_for_subset(feature_subset: str) -> tuple[tuple[int, int], ...]:
+    """Return D4-synchronized (sin, cos) index pairs in the sliced tensor space."""
+    if feature_subset not in WSTS_FEATURE_SUBSETS:
+        raise ValueError(f"Unsupported feature_subset={feature_subset!r}")
+    return tuple(WSTS_FEATURE_SUBSETS[feature_subset]["vector_pairs"])
+
+
+def slice_wsts_feature_subset(tensor: torch.Tensor, feature_subset: str) -> torch.Tensor:
+    """Slice 43-channel WSTS tensor [..., 43, H, W] to the requested feature subset."""
+    if feature_subset not in WSTS_FEATURE_SUBSETS:
+        raise ValueError(f"Unsupported feature_subset={feature_subset!r}")
+    if feature_subset == "all" or tensor.shape[-3] != 43:
+        return tensor
+    indices = WSTS_FEATURE_SUBSETS[feature_subset]["indices"]
+    idx_t = torch.tensor(indices, device=tensor.device, dtype=torch.long)
+    return tensor.index_select(-3, idx_t)
 
 FOLD0_PARENT_AP = 0.4420984000355214
 FOLD0_FREEZE_GATE_AP = 0.455217
@@ -124,11 +144,14 @@ def expand_wsts_23_to_43(
     af_raw = torch.nan_to_num(x[:, -1:, :, :], nan=0.0)
     binary_af = (af_raw > 0.0).float()
 
-    # Keep raw landcover indices [1..17]; map missing/out-of-range (0 -> -1) to class 16
-    lc_raw = torch.nan_to_num(x[:, 16, :, :], nan=17.0).long() - 1
+    # Keep raw landcover indices [1..17]; preserve NaN-padded pixels as all-zero one-hot
+    lc_raw_f = x[:, 16, :, :]
+    lc_is_nan = torch.isnan(lc_raw_f)
+    lc_raw = torch.nan_to_num(lc_raw_f, nan=17.0).long() - 1
     lc_clamped = torch.where((lc_raw < 0) | (lc_raw > 16), torch.full_like(lc_raw, 16), lc_raw)
     one_hot = torch.zeros((t_len, 17, height, width), dtype=torch.float32)
     one_hot.scatter_(1, lc_clamped.unsqueeze(1), 1.0)
+    one_hot = one_hot.masked_fill(lc_is_nan.unsqueeze(1), 0.0)
 
     x_sine, degree_cos = sine_encode_and_cosines(x, WSTS_DEGREE_SOURCE_CHANNELS)
     m_t = torch.from_numpy(means.astype(np.float32)).view(1, 23, 1, 1)
@@ -165,10 +188,13 @@ def expand_wsts_23_to_43_torch(
     af_raw = torch.nan_to_num(x[:, :, -1:, :, :], nan=0.0)
     binary_af = (af_raw > 0.0).float()
 
-    lc_raw = torch.nan_to_num(x[:, :, 16, :, :], nan=17.0).long() - 1
+    lc_raw_f = x[:, :, 16, :, :]
+    lc_is_nan = torch.isnan(lc_raw_f)
+    lc_raw = torch.nan_to_num(lc_raw_f, nan=17.0).long() - 1
     lc_clamped = torch.where((lc_raw < 0) | (lc_raw > 16), torch.full_like(lc_raw, 16), lc_raw)
     one_hot = torch.zeros((b_sz, t_len, 17, height, width), dtype=torch.float32, device=x.device)
     one_hot.scatter_(2, lc_clamped.unsqueeze(2), 1.0)
+    one_hot = one_hot.masked_fill(lc_is_nan.unsqueeze(2), 0.0)
 
     x_flat = x.reshape(b_sz * t_len, 23, height, width)
     x_sine_f, deg_cos_f = sine_encode_and_cosines(x_flat, WSTS_DEGREE_SOURCE_CHANNELS)
@@ -399,6 +425,7 @@ class WSTSHDF5Dataset(Dataset[Any]):
         max_cache_bytes: int = 3_000_000_000,
         mmap_dir: Path | None = None,
         return_raw_23: bool = False,
+        include_next_target: bool = False,
         seed: int = 42,
     ) -> None:
         self.hdf5_root = hdf5_root
@@ -412,6 +439,7 @@ class WSTSHDF5Dataset(Dataset[Any]):
         self.return_event_meta = return_event_meta
         self.mmap_dir = mmap_dir
         self.return_raw_23 = bool(return_raw_23)
+        self.include_next_target = bool(include_next_target)
         self.rng = np.random.default_rng(seed)
         self._fire_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
         self._mmap_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
@@ -463,8 +491,10 @@ class WSTSHDF5Dataset(Dataset[Any]):
                         encoding="utf-8",
                     )
 
+        self._file_n_frames: dict[Path, int] = {}
         for year, fp_str, n_frames in file_counts:
             fp = Path(fp_str)
+            self._file_n_frames[fp] = n_frames
             n_samples = max(0, n_frames - history_steps)
             for local_idx in range(n_samples):
                 self.index_map.append((year, fp.stem, fp, local_idx))
@@ -535,6 +565,8 @@ class WSTSHDF5Dataset(Dataset[Any]):
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
         year, _, fp, local_idx = self.index_map[index]
         start, end = local_idx, local_idx + self.history_steps + 1
+        n_frames = self._file_n_frames.get(fp, end)
+        has_y2 = bool(self.is_train and self.include_next_target and (end < n_frames))
         if self.return_raw_23:
             mm = self._get_mmap(year, fp)
             if mm is not None:
@@ -547,7 +579,21 @@ class WSTSHDF5Dataset(Dataset[Any]):
                             np.nan_to_num(np.asarray(mm[end - 1, -1], dtype=np.float32), nan=0.0)
                             > 0.0
                         ).astype(np.float32)
-                        raw_crop, y_crop = self._fire_offset_crop(raw_x, y, size)
+                        y2_raw = (
+                            (
+                                np.nan_to_num(np.asarray(mm[end, -1], dtype=np.float32), nan=0.0) > 0.0
+                            ).astype(np.float32)
+                            if has_y2
+                            else np.zeros_like(y)
+                        )
+                        raw_crop, y_crop, top, left = self._fire_offset_crop(
+                            raw_x, y, size, return_box=True
+                        )
+                        if self.include_next_target:
+                            ph, pw = max(0, size - height), max(0, size - width)
+                            if ph > 0 or pw > 0:
+                                y2_raw = np.pad(y2_raw, ((0, ph), (0, pw)))
+                            y2_crop = y2_raw[top : top + size, left : left + size].copy()
                     else:
                         af_slice = np.asarray(mm[start:end, -1], dtype=np.float32)
                         y_full = (np.nan_to_num(af_slice[-1], nan=0.0) > 0.0).astype(np.float32)
@@ -577,7 +623,27 @@ class WSTSHDF5Dataset(Dataset[Any]):
                             copy=True,
                         )
                         y_crop = y_full[top : top + size, left : left + size].copy()
+                        if self.include_next_target:
+                            y2_crop = (
+                                (
+                                    np.nan_to_num(
+                                        np.asarray(mm[end, -1, top : top + size, left : left + size], dtype=np.float32),
+                                        nan=0.0,
+                                    )
+                                    > 0.0
+                                ).astype(np.float32)
+                                if has_y2
+                                else np.zeros_like(y_crop)
+                            )
                     tsdf_raw = torch.from_numpy(_binary_tsdf(y_crop > 0.5)).unsqueeze(0)
+                    if self.include_next_target:
+                        return (
+                            torch.from_numpy(raw_crop),
+                            torch.from_numpy(y_crop),
+                            tsdf_raw,
+                            torch.from_numpy(y2_crop),
+                            torch.tensor(1.0 if has_y2 else 0.0, dtype=torch.float32),
+                        )
                     return (
                         torch.from_numpy(raw_crop),
                         torch.from_numpy(y_crop),
@@ -589,17 +655,36 @@ class WSTSHDF5Dataset(Dataset[Any]):
                 ).astype(np.float32)
                 return torch.from_numpy(raw_x), torch.from_numpy(y)
 
-        imgs = self._get_fire_slice(year, fp, start, end)
+        imgs = self._get_fire_slice(year, fp, start, min(n_frames, end + 1) if self.include_next_target else end)
 
-        raw_x = imgs[:-1]  # [T, C, H, W]
-        y_raw = imgs[-1, -1]
+        raw_x = imgs[: self.history_steps]  # [T, C, H, W]
+        y_raw = imgs[self.history_steps, -1]
         y = (np.nan_to_num(y_raw, nan=0.0) > 0.0).astype(np.float32)  # [H, W]
 
         if self.is_train:
             # Crop 23-ch tensor BEFORE 23->43 expansion (4-8x less allocation & faster I/O)
-            raw_crop, y_crop = self._fire_offset_crop(raw_x, y, self.crop_size)
+            raw_crop, y_crop, top, left = self._fire_offset_crop(raw_x, y, self.crop_size, return_box=True)
+            if self.include_next_target:
+                h_orig, w_orig = y.shape
+                y2_full = (
+                    (np.nan_to_num(imgs[self.history_steps + 1, -1], nan=0.0) > 0.0).astype(np.float32)
+                    if (has_y2 and imgs.shape[0] > self.history_steps + 1)
+                    else np.zeros_like(y)
+                )
+                ph, pw = max(0, self.crop_size - h_orig), max(0, self.crop_size - w_orig)
+                if ph > 0 or pw > 0:
+                    y2_full = np.pad(y2_full, ((0, ph), (0, pw)))
+                y2_crop = y2_full[top : top + self.crop_size, left : left + self.crop_size].copy()
             if self.return_raw_23:
                 tsdf_raw = torch.from_numpy(_binary_tsdf(y_crop > 0.5)).unsqueeze(0)
+                if self.include_next_target:
+                    return (
+                        torch.from_numpy(np.asarray(raw_crop, dtype=np.float32).copy()),
+                        torch.from_numpy(y_crop.copy()),
+                        tsdf_raw,
+                        torch.from_numpy(y2_crop),
+                        torch.tensor(1.0 if has_y2 else 0.0, dtype=torch.float32),
+                    )
                 return (
                     torch.from_numpy(np.asarray(raw_crop, dtype=np.float32).copy()),
                     torch.from_numpy(y_crop.copy()),
@@ -608,12 +693,23 @@ class WSTSHDF5Dataset(Dataset[Any]):
             x = expand_wsts_23_to_43(raw_crop, self.means, self.stds)
             xt = torch.from_numpy(x)
             yt = torch.from_numpy(y_crop).unsqueeze(0)
+            yt2 = torch.from_numpy(y2_crop).unsqueeze(0) if self.include_next_target else None
             if self.augment_d4:
                 op_idx = int(self.rng.integers(0, 8))
                 xt = transform_sincos_channels_d4(xt.unsqueeze(0), WSTS_VECTOR_CHANNEL_PAIRS, op_idx).squeeze(0)
                 yt = transform_sincos_channels_d4(yt.unsqueeze(0), (), op_idx).squeeze(0)
+                if yt2 is not None:
+                    yt2 = transform_sincos_channels_d4(yt2.unsqueeze(0), (), op_idx).squeeze(0)
             y_sq = yt.squeeze(0)
             tsdf = torch.from_numpy(_binary_tsdf(y_sq.numpy() > 0.5)).unsqueeze(0)
+            if yt2 is not None:
+                return (
+                    xt,
+                    y_sq,
+                    tsdf,
+                    yt2.squeeze(0),
+                    torch.tensor(1.0 if has_y2 else 0.0, dtype=torch.float32),
+                )
             return xt, y_sq, tsdf
 
         if self.return_raw_23:
@@ -624,20 +720,31 @@ class WSTSHDF5Dataset(Dataset[Any]):
         x = expand_wsts_23_to_43(raw_x, self.means, self.stds)
         return torch.from_numpy(x), torch.from_numpy(y)
 
-    def _fire_offset_crop(self, x: np.ndarray, y: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+    def _fire_offset_crop(
+        self,
+        x: np.ndarray,
+        y: np.ndarray,
+        size: int,
+        *,
+        return_box: bool = False,
+    ) -> Any:
         _, ch, height, width = x.shape
         if height < size or width < size:
             ph, pw = max(0, size - height), max(0, size - width)
-            x = np.pad(x, ((0, 0), (0, 0), (0, ph), (0, pw)))
+            if ch == 23:
+                x_f = x.astype(np.float32) if not np.issubdtype(x.dtype, np.floating) else x
+                x = np.pad(x_f, ((0, 0), (0, 0), (0, ph), (0, pw)), constant_values=np.nan)
+            else:
+                x = np.pad(x, ((0, 0), (0, 0), (0, ph), (0, pw)))
             y = np.pad(y, ((0, ph), (0, pw)))
             _, _, height, width = x.shape
         if height == size and width == size:
-            return x, y
+            return (x, y, 0, 0) if return_box else (x, y)
 
         af_ch = 39 if ch == 43 else -1
-        af_any = np.greater(x[:, af_ch], 0.0).any(axis=0)
+        af_any = np.greater(np.nan_to_num(x[:, af_ch], nan=0.0), 0.0).any(axis=0)
         best_score = -1.0
-        best_crop: tuple[np.ndarray, np.ndarray] | None = None
+        best_crop: tuple[np.ndarray, np.ndarray, int, int] | None = None
         for _ in range(10):
             top = int(self.rng.integers(0, height - size + 1))
             left = int(self.rng.integers(0, width - size + 1))
@@ -646,9 +753,11 @@ class WSTSHDF5Dataset(Dataset[Any]):
             score = float(afc.mean()) + 1000.0 * float(yc.mean())
             if score > best_score:
                 best_score = score
-                best_crop = (x[:, :, top : top + size, left : left + size], yc)
+                best_crop = (x[:, :, top : top + size, left : left + size], yc, top, left)
         assert best_crop is not None
-        return best_crop
+        if return_box:
+            return best_crop
+        return best_crop[0], best_crop[1]
 
 
 def _iter_tiled_scene_logits(
@@ -678,13 +787,22 @@ def _iter_tiled_scene_logits(
         assert isinstance(out, torch.Tensor)
         return out
 
-    bb_name = str(getattr(getattr(model, "spec", None), "backbone_name", ""))
+    spec_m = getattr(model, "spec", None)
+    bb_name = str(getattr(spec_m, "backbone_name", ""))
+    subset = str(getattr(spec_m, "feature_subset", "all"))
+    vec_pairs = vector_pairs_for_subset(subset)
     use_amp, amp_dtype, _ = _resolve_amp(device, bb_name)
     tile_bs = max(1, int(tile_batch_size))
     scene = inputs[0].to(device, non_blocking=True)
     pad_h = (tile_size - height % tile_size) % tile_size
     pad_w = (tile_size - width % tile_size) % tile_size
-    scene_pad = functional.pad(scene, (0, pad_w, 0, pad_h)) if (pad_h > 0 or pad_w > 0) else scene
+    if pad_h > 0 or pad_w > 0:
+        if ch == 23:
+            scene_pad = functional.pad(scene.float(), (0, pad_w, 0, pad_h), value=float("nan"))
+        else:
+            scene_pad = functional.pad(scene, (0, pad_w, 0, pad_h), value=0.0)
+    else:
+        scene_pad = scene
     ny = (height + pad_h) // tile_size
     nx = (width + pad_w) // tile_size
     tiles_gpu = (
@@ -699,16 +817,17 @@ def _iter_tiled_scene_logits(
             if means_t is None or stds_t is None:
                 raise ValueError("means_t and stds_t are required when evaluating raw 23-channel scenes")
             batch_tiles = expand_wsts_23_to_43_torch(batch_tiles, means_t, stds_t)
+        batch_tiles_sub = slice_wsts_feature_subset(batch_tiles, subset)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
             if tta_views > 1:
                 logits_b = predict_with_d4_tta(
                     _predict_chunk,
-                    batch_tiles,
-                    WSTS_VECTOR_CHANNEL_PAIRS,
+                    batch_tiles_sub,
+                    vec_pairs,
                     num_views=tta_views,
                 )
             else:
-                logits_b = _predict_chunk(batch_tiles)
+                logits_b = _predict_chunk(batch_tiles_sub)
         assert isinstance(logits_b, torch.Tensor)
         logits_np = logits_b[:, 0].float().detach().cpu().numpy()
         for local_i, (top, left, vh, vw) in enumerate(coords[start : start + tile_bs]):
@@ -1071,13 +1190,20 @@ def export_val_logits_npz(
     return out_npz
 
 
-def _build_synthetic_datasets(seed: int = 42) -> tuple[Dataset[Any], Dataset[Any]]:
+def _build_synthetic_datasets(
+    seed: int = 42,
+    *,
+    include_next_target: bool = False,
+) -> tuple[Dataset[Any], Dataset[Any]]:
     class _SynDS(Dataset[Any]):
-        def __init__(self, n: int, s: int) -> None:
+        def __init__(self, n: int, s: int, with_next: bool = False) -> None:
+            self.with_next = with_next
             rng = np.random.default_rng(s)
             self.x = rng.normal(0.0, 0.5, size=(n, 5, 43, 128, 128)).astype(np.float32)
             # Structured directional signal so wind & active fire carry learnable signal
             yy, xx = np.mgrid[:128, :128]
+            self._y_list: list[np.ndarray] = []
+            self._y2_list: list[np.ndarray] = []
             for i in range(n):
                 cx, cy = 48 + (i % 5) * 8, 48 + (i % 4) * 8
                 r2 = (xx - cx) ** 2 + (yy - cy) ** 2
@@ -1090,18 +1216,30 @@ def _build_synthetic_datasets(seed: int = 42) -> tuple[Dataset[Any], Dataset[Any
                 shift_x = int(round(3.0 * math.sin(theta)))
                 shift_y = int(round(-3.0 * math.cos(theta)))
                 r2_next = (xx - (cx + shift_x)) ** 2 + (yy - (cy + shift_y)) ** 2
-                if i == 0:
-                    self._y_list = []
                 self._y_list.append((r2_next < 72).astype(np.float32))
+                r2_next2 = (xx - (cx + 2 * shift_x)) ** 2 + (yy - (cy + 2 * shift_y)) ** 2
+                self._y2_list.append((r2_next2 < 80).astype(np.float32))
             self.y = np.stack(self._y_list, axis=0)
+            self.y2 = np.stack(self._y2_list, axis=0)
 
         def __len__(self) -> int:
             return len(self.x)
 
-        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
-            return torch.from_numpy(self.x[idx]), torch.from_numpy(self.y[idx])
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, ...]:
+            x_t = torch.from_numpy(self.x[idx])
+            y_t = torch.from_numpy(self.y[idx])
+            if self.with_next:
+                ts_t = torch.from_numpy(_binary_tsdf(self.y[idx] > 0.5)).unsqueeze(0)
+                return (
+                    x_t,
+                    y_t,
+                    ts_t,
+                    torch.from_numpy(self.y2[idx]),
+                    torch.tensor(1.0, dtype=torch.float32),
+                )
+            return x_t, y_t
 
-    return _SynDS(8, seed), _SynDS(4, seed + 100)
+    return _SynDS(8, seed, with_next=include_next_target), _SynDS(4, seed + 100, with_next=False)
 
 
 def _wsts_worker_init(worker_id: int) -> None:
@@ -1165,18 +1303,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=2e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1)
-    parser.add_argument("--drop-path-rate", type=float, default=0.15)
+    parser.add_argument("--drop-path-rate", type=float, default=0.05)
     parser.add_argument("--tta-views", type=int, default=4)
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--pretrain-epochs", type=int, default=3)
-    parser.add_argument("--loss-mode", choices=("bce_tsdf", "focal_dice_tsdf"), default="bce_tsdf")
+    parser.add_argument(
+        "--feature-subset",
+        choices=("all", "veg", "veg_topo"),
+        default="all",
+    )
+    parser.add_argument(
+        "--loss-mode",
+        choices=("bce_tsdf", "focal_clean", "focal_dice_tsdf"),
+        default="bce_tsdf",
+    )
     parser.add_argument("--bce-pos-weight", type=float, default=10.0)
+    parser.add_argument("--focal-alpha", type=float, default=0.75)
+    parser.add_argument("--focal-gamma", type=float, default=2.0)
+    parser.add_argument("--dice-weight", type=float, default=0.0)
     parser.add_argument("--tsdf-weight", type=float, default=0.05)
+    parser.add_argument("--rollout-steps", type=int, default=1)
+    parser.add_argument("--rollout-weight", type=float, default=0.35)
+    parser.add_argument("--use-physics-attention", action="store_true")
+    parser.add_argument("--use-advection", action="store_true")
+    parser.add_argument("--no-reliability-gate", action="store_true")
+    parser.add_argument("--full-res-env-channels", type=int, default=24)
     parser.add_argument("--attention-heads", type=int, default=16)
     parser.add_argument("--bottleneck-dropout", type=float, default=0.05)
-    parser.add_argument("--input-noise-std", type=float, default=0.01)
+    parser.add_argument("--input-noise-std", type=float, default=0.0)
+    parser.add_argument("--ema-decay", type=float, default=0.996)
     parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--eval-every", type=int, default=3)
     parser.add_argument("--eval-start", type=int, default=4)
@@ -1184,6 +1341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
     parser.add_argument("--mmap-dir", type=Path, default=None)
     parser.add_argument("--export-val-npz", type=Path, default=None)
+    parser.add_argument("--export-size", type=int, default=96)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -1240,7 +1398,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     means_t: torch.Tensor | None = None
     stds_t: torch.Tensor | None = None
     if args.synthetic_smoke:
-        train_ds, val_ds = _build_synthetic_datasets(args.seed)
+        train_ds, val_ds = _build_synthetic_datasets(
+            args.seed, include_next_target=(int(args.rollout_steps) >= 2)
+        )
         expected_val_year: int | None = None
         pos_weight = 25.0
     else:
@@ -1263,6 +1423,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_cache_bytes=train_cache_bytes,
             mmap_dir=args.mmap_dir,
             return_raw_23=use_mmap,
+            include_next_target=(int(args.rollout_steps) >= 2),
             seed=args.seed,
         )
         val_ds = WSTSHDF5Dataset(
@@ -1299,11 +1460,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     model = PhysicsGatedUTAEAR(
-        WSTSUTAEARSpec(
+        spec_for_wsts_subset(
+            args.feature_subset,
             backbone_name=args.backbone,
             pretrained=bool(args.pretrained and not args.synthetic_smoke),
             attention_heads=int(args.attention_heads),
-            drop_path_rate=args.drop_path_rate,
+            rollout_steps=int(args.rollout_steps),
+            use_physics_attention=bool(args.use_physics_attention),
+            use_advection=bool(args.use_advection),
+            use_reliability_gate=bool(not args.no_reliability_gate),
+            full_res_env_channels=int(args.full_res_env_channels),
+            drop_path_rate=float(args.drop_path_rate),
             bottleneck_dropout=float(args.bottleneck_dropout),
             input_noise_std=float(args.input_noise_std),
             control_mode=args.control_mode,
@@ -1325,6 +1492,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 logits_t,
                 target_t,
                 pos_weight=float(args.bce_pos_weight),
+                dice_weight=float(args.dice_weight),
+                tsdf_pred=tsdf_p,
+                tsdf_target=tsdf_t,
+                tsdf_weight=float(args.tsdf_weight),
+            )
+        if args.loss_mode == "focal_clean":
+            return wsts_clean_focal_loss(
+                logits_t,
+                target_t,
+                alpha=float(args.focal_alpha),
+                gamma=float(args.focal_gamma),
+                dice_weight=float(args.dice_weight),
                 tsdf_pred=tsdf_p,
                 tsdf_target=tsdf_t,
                 tsdf_weight=float(args.tsdf_weight),
@@ -1368,7 +1547,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             model.train()
             p_acc_t = torch.zeros((), device=device)
             for b_idx, batch in enumerate(pt_loader):
-                xb, yb = batch[0].to(device, non_blocking=True), batch[1].to(device, non_blocking=True)
+                xb = slice_wsts_feature_subset(
+                    batch[0].to(device, non_blocking=True), args.feature_subset
+                )
+                yb = batch[1].to(device, non_blocking=True)
                 if yb.ndim == 3:
                     yb = yb.unsqueeze(1)
                 pt_opt.zero_grad(set_to_none=True)
@@ -1390,7 +1572,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         pt_ds.close()
 
     # Initialize EMA AFTER optional external pretraining so random weights never enter shadow
-    ema = ModelEMA(model, decay=0.999)
+    ema = ModelEMA(model, decay=float(args.ema_decay))
     enc_mult = float(args.encoder_lr_mult)
     if abs(enc_mult - 1.0) > 1e-6:
         enc_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("encoder.")]
@@ -1461,6 +1643,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 tsdf_tgt = torch.from_numpy(
                     np.stack([_binary_tsdf(yb[i, 0].detach().cpu().numpy() > 0.5) for i in range(yb.shape[0])], axis=0)
                 ).unsqueeze(1).to(device)
+            yb2 = batch[3].to(device, non_blocking=True) if len(batch) >= 5 else None
+            has_y2 = batch[4].to(device, non_blocking=True) if len(batch) >= 5 else None
+            if yb2 is not None and yb2.ndim == 3:
+                yb2 = yb2.unsqueeze(1)
 
             if xb.shape[2] == 23:
                 assert means_t is not None and stds_t is not None
@@ -1470,12 +1656,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                     xb_aug: list[torch.Tensor] = []
                     yb_aug: list[torch.Tensor] = []
                     ts_aug: list[torch.Tensor] = []
+                    yb2_aug: list[torch.Tensor] = []
                     for i_b in range(xb.shape[0]):
                         op_i = int(ops[i_b])
                         if op_i == 0:
                             xb_aug.append(xb[i_b])
                             yb_aug.append(yb[i_b])
                             ts_aug.append(tsdf_tgt[i_b])
+                            if yb2 is not None:
+                                yb2_aug.append(yb2[i_b])
                         else:
                             xb_aug.append(
                                 transform_sincos_channels_d4(
@@ -1488,13 +1677,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                             ts_aug.append(
                                 transform_sincos_channels_d4(tsdf_tgt[i_b : i_b + 1], (), op_i)[0]
                             )
+                            if yb2 is not None:
+                                yb2_aug.append(
+                                    transform_sincos_channels_d4(yb2[i_b : i_b + 1], (), op_i)[0]
+                                )
                     xb = torch.stack(xb_aug, dim=0)
                     yb = torch.stack(yb_aug, dim=0)
                     tsdf_tgt = torch.stack(ts_aug, dim=0)
+                    if yb2 is not None:
+                        yb2 = torch.stack(yb2_aug, dim=0)
+            xb = slice_wsts_feature_subset(xb, args.feature_subset)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                out = model(xb, return_aux=True, control_seed=args.seed + epoch * 1000 + b_idx)
+                out = model(
+                    xb,
+                    rollout_steps=int(args.rollout_steps),
+                    return_aux=True,
+                    control_seed=args.seed + epoch * 1000 + b_idx,
+                )
                 assert isinstance(out, dict)
                 loss = _compute_loss(
                     out["logits"],
@@ -1503,6 +1704,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                     tsdf_p=out["tsdf"],
                     tsdf_t=tsdf_tgt,
                 )
+                if (
+                    int(args.rollout_steps) >= 2
+                    and yb2 is not None
+                    and has_y2 is not None
+                    and "rollout_logits" in out
+                ):
+                    valid_y2 = has_y2 > 0.5
+                    if bool(valid_y2.any()):
+                        loss2 = _compute_loss(
+                            out["rollout_logits"][valid_y2, 1],
+                            yb2[valid_y2],
+                            focal_pos_w=pos_weight,
+                            tsdf_p=None,
+                            tsdf_t=None,
+                        )
+                        loss = loss + float(args.rollout_weight) * loss2
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)
                 consecutive_nonfinite += 1
@@ -1627,9 +1844,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "fold_id": args.fold_id,
                     "mode": args.mode,
                     "backbone": args.backbone,
+                    "feature_subset": args.feature_subset,
                     "attention_heads": int(args.attention_heads),
                     "loss_mode": args.loss_mode,
                     "bce_pos_weight": float(args.bce_pos_weight),
+                    "focal_alpha": float(args.focal_alpha),
+                    "focal_gamma": float(args.focal_gamma),
+                    "dice_weight": float(args.dice_weight),
+                    "tsdf_weight": float(args.tsdf_weight),
+                    "rollout_steps": int(args.rollout_steps),
+                    "rollout_weight": float(args.rollout_weight),
+                    "use_physics_attention": bool(args.use_physics_attention),
+                    "use_advection": bool(args.use_advection),
+                    "use_reliability_gate": bool(not args.no_reliability_gate),
+                    "full_res_env_channels": int(args.full_res_env_channels),
+                    "ema_decay": float(args.ema_decay),
+                    "drop_path_rate": float(args.drop_path_rate),
+                    "input_noise_std": float(args.input_noise_std),
                     "pretrained_loaded": bool(model.pretrained_loaded),
                     "control_mode": args.control_mode,
                     "best_epoch": epoch,
@@ -1693,6 +1924,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tile_batch_size=64,
             fit_calibration=True,
             export_npz_path=args.export_val_npz,
+            export_size=int(args.export_size),
             means=means,
             stds=stds,
         )

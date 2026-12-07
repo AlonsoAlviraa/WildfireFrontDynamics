@@ -24,6 +24,7 @@ from scripts.train_track2_wsts_utae_ar import (
     expand_wsts_23_to_43,
     expand_wsts_23_to_43_torch,
     export_val_logits_npz,
+    slice_wsts_feature_subset,
     stage_fold_to_fp16_mmap,
 )
 from wildfire_front.ml.d4_vector_aug import (
@@ -38,7 +39,9 @@ from wildfire_front.ml.wsts_utae_ar_physics import (
     PhysicsGatedUTAEAR,
     WSTSUTAEARSpec,
     calibrate_temperature_and_area_threshold,
+    spec_for_wsts_subset,
     wsts_bce_tsdf_loss,
+    wsts_clean_focal_loss,
     wsts_focal_dice_tsdf_loss,
 )
 
@@ -503,3 +506,101 @@ def test_resolve_amp_convnext_fp32_on_turing_and_bf16_on_ampere(monkeypatch: pyt
     assert _resolve_amp(cuda_dev, "convnext_tiny") == (True, torch.bfloat16, False)
     assert _resolve_amp(cuda_dev, "resnet18") == (True, torch.bfloat16, False)
     assert _resolve_amp(torch.device("cpu"), "convnext_tiny") == (False, torch.float32, False)
+
+
+def test_nan_padding_zero_43ch_and_reliability_gate_const_channel(tmp_path: Path) -> None:
+    means = np.full(23, 5.0, dtype=np.float32)
+    stds = np.full(23, 2.0, dtype=np.float32)
+    raw = np.full((5, 23, 20, 24), 7.0, dtype=np.float32)
+    raw[:, 16] = 3.0
+    raw[:, [7, 13, 19]] = 45.0
+    raw[:, 22] = 0.0
+    raw[:, 22, 5:10, 5:10] = 1200.0
+    # Simulate padded region using NaNs (as done for small raw-23 scenes)
+    raw[:, :, 16:, :] = np.nan
+    raw[:, :, :, 20:] = np.nan
+
+    exp_cpu = expand_wsts_23_to_43(raw, means, stds)
+    exp_gpu = expand_wsts_23_to_43_torch(
+        torch.from_numpy(raw).unsqueeze(0),
+        torch.from_numpy(means),
+        torch.from_numpy(stds),
+    )[0].numpy()
+    assert np.allclose(exp_cpu, exp_gpu, atol=1e-5)
+    assert np.all(exp_cpu[:, :, 16:, :] == 0.0)
+    assert np.all(exp_cpu[:, :, :, 20:] == 0.0)
+    # Valid region must retain one-hot landcover class index (class 3 -> 0-based index 2 -> ch 18)
+    assert np.all(exp_cpu[:, 18, :16, :20] == 1.0)
+
+
+def test_feature_subsets_clean_focal_rollout2_and_cross_subset_ensemble(tmp_path: Path) -> None:
+    xb_full = torch.zeros(2, 5, 43, 64, 64)
+    xb_full[:, :, 39, 16:28, 16:28] = 1.0  # constant/sparse binary active fire + constant zero bg channels
+    xb_full[:, :, 0:5] = 0.25
+    xb_full[:, :, 13] = 0.5
+    xb_full[:, :, 41] = 0.5
+    yb1 = torch.zeros(2, 1, 64, 64)
+    yb1[:, :, 16:30, 16:30] = 1.0
+    yb2 = torch.zeros(2, 1, 64, 64)
+    yb2[:, :, 15:32, 15:32] = 1.0
+
+    for subset, exp_ch in (("all", 43), ("veg", 7), ("veg_topo", 12)):
+        xb_sub = slice_wsts_feature_subset(xb_full, subset)
+        assert xb_sub.shape == (2, 5, exp_ch, 64, 64)
+        for bb in ("resnet18", "convnext_tiny"):
+            m = PhysicsGatedUTAEAR(
+                spec_for_wsts_subset(subset, backbone_name=bb, pretrained=False, rollout_steps=2)
+            )
+            if m.reliability_gate is not None:
+                gated = m.reliability_gate(xb_sub)
+                assert torch.allclose(gated, xb_sub, atol=1e-6)
+            m.train()
+            out = m(xb_sub, rollout_steps=2, return_aux=True)
+            assert isinstance(out, dict)
+            assert out["logits"].shape == (2, 1, 64, 64)
+            assert out["rollout_logits"].shape == (2, 2, 1, 64, 64)
+            with torch.no_grad():
+                logits_only = m(xb_sub)
+                assert isinstance(logits_only, torch.Tensor) and logits_only.shape == (2, 1, 64, 64)
+            l1 = wsts_clean_focal_loss(out["logits"], yb1, alpha=0.75, gamma=2.0, tsdf_pred=out["tsdf"])
+            l2 = wsts_clean_focal_loss(out["rollout_logits"][:, 1], yb2, alpha=0.75, gamma=2.0)
+            loss = l1 + 0.35 * l2
+            loss.backward()
+            assert torch.isfinite(loss)
+            for p in m.parameters():
+                if p.grad is not None:
+                    assert torch.isfinite(p.grad).all()
+
+    class _OddRaw23DS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            rng = np.random.default_rng(idx + 3)
+            raw = rng.normal(0.0, 1.0, size=(5, 23, 73, 91)).astype(np.float16)
+            raw[:, 16] = np.float16(3.0)
+            raw[:, [7, 13, 19]] = np.float16(30.0)
+            raw[:, -1] = np.float16(0.0)
+            raw[:, -1, 10:25, 15:30] = np.float16(100.0)
+            y = np.zeros((73, 91), dtype=np.float32)
+            y[10:26, 15:31] = 1.0
+            return torch.from_numpy(raw), torch.from_numpy(y)
+
+    means = np.zeros(23, dtype=np.float32)
+    stds = np.ones(23, dtype=np.float32)
+    m_all = PhysicsGatedUTAEAR(spec_for_wsts_subset("all", backbone_name="resnet18", pretrained=False))
+    m_veg = PhysicsGatedUTAEAR(spec_for_wsts_subset("veg", backbone_name="resnet18", pretrained=False))
+    loader = DataLoader(_OddRaw23DS(), batch_size=1, sampler=SequentialSampler(_OddRaw23DS()))
+    ens_rep = evaluate_ensemble_tiled128(
+        [(m_all, 1.0), (m_veg, 1.1)],
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        tile_size=64,
+        tta_views=2,
+        tile_batch_size=2,
+        means=means,
+        stds=stds,
+    )
+    assert np.isfinite(float(ens_rep["micro_average_precision"]))
+    assert np.isfinite(float(ens_rep["prob_mean_ap"])) and np.isfinite(float(ens_rep["logit_mean_ap"]))

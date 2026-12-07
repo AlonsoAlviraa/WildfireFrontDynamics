@@ -31,7 +31,10 @@ from scripts.train_track2_wsts_utae_ar import (  # noqa: E402
     stage_fold_to_fp16_mmap,
 )
 from wildfire_front.ml.wsts_12fold_protocol import official_fold_row  # noqa: E402
-from wildfire_front.ml.wsts_utae_ar_physics import PhysicsGatedUTAEAR, WSTSUTAEARSpec  # noqa: E402
+from wildfire_front.ml.wsts_utae_ar_physics import (  # noqa: E402
+    PhysicsGatedUTAEAR,
+    spec_for_wsts_subset,
+)
 
 
 def _count_h5(path: Path) -> int:
@@ -178,8 +181,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=2e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1)
-    parser.add_argument("--loss-mode", choices=("bce_tsdf", "focal_dice_tsdf"), default="bce_tsdf")
+    parser.add_argument("--loss-mode", choices=("bce_tsdf", "focal_clean", "focal_dice_tsdf"), default="bce_tsdf")
     parser.add_argument("--bce-pos-weight", type=float, default=10.0)
+    parser.add_argument("--focal-alpha", type=float, default=0.75)
+    parser.add_argument("--focal-gamma", type=float, default=2.0)
+    parser.add_argument("--dice-weight", type=float, default=0.0)
+    parser.add_argument("--tsdf-weight", type=float, default=0.05)
+    parser.add_argument("--feature-subset", choices=("all", "veg", "veg_topo"), default="all")
+    parser.add_argument("--rollout-steps", type=int, default=1)
+    parser.add_argument("--rollout-weight", type=float, default=0.35)
+    parser.add_argument("--use-physics-attention", action="store_true")
+    parser.add_argument("--use-advection", action="store_true")
+    parser.add_argument("--no-reliability-gate", action="store_true")
+    parser.add_argument("--full-res-env-channels", type=int, default=24)
+    parser.add_argument("--ema-decay", type=float, default=0.996)
+    parser.add_argument("--drop-path-rate", type=float, default=0.05)
+    parser.add_argument("--input-noise-std", type=float, default=0.0)
+    parser.add_argument("--export-size", type=int, default=96)
     parser.add_argument("--attention-heads", type=int, default=16)
     parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--tta-views", type=int, default=4)
@@ -191,6 +209,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--mmap-dir", type=Path, default=_default_mmap_dir())
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
+    parser.add_argument("--skip-controls", action="store_true")
+    parser.add_argument("--ensemble-only", action="store_true")
+    parser.add_argument("--ensemble-member-dirs", nargs="*", type=Path, default=())
     parser.add_argument("--force-retrain", action="store_true")
     parser.add_argument("--skip-track3", action="store_true")
     parser.add_argument("--synthetic-smoke", action="store_true")
@@ -218,11 +239,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     log_path = args.out_root / "track2_suite.log"
     backbones = [str(b).strip() for b in args.backbones if str(b).strip()]
-    if not backbones:
+    if not backbones and not args.ensemble_only:
         raise ValueError("--backbones must contain at least one backbone name")
-    primary_bb = backbones[0]
-    configs_list: list[tuple[str, str]] = [(bb, "none") for bb in backbones]
-    configs_list.extend([(primary_bb, "constant"), (primary_bb, "shuffled")])
+    primary_bb = backbones[0] if backbones else "resnet18"
+    configs_list: list[tuple[str, str]] = []
+    if not args.ensemble_only:
+        configs_list = [(bb, "none") for bb in backbones]
+        if not args.skip_controls:
+            configs_list.extend([(primary_bb, "constant"), (primary_bb, "shuffled")])
     configs: tuple[tuple[str, str], ...] = tuple(configs_list)
 
     log_lock = threading.Lock()
@@ -279,6 +303,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(args.loss_mode),
                 "--bce-pos-weight",
                 str(args.bce_pos_weight),
+                "--focal-alpha",
+                str(args.focal_alpha),
+                "--focal-gamma",
+                str(args.focal_gamma),
+                "--dice-weight",
+                str(args.dice_weight),
+                "--tsdf-weight",
+                str(args.tsdf_weight),
+                "--feature-subset",
+                str(args.feature_subset),
+                "--rollout-steps",
+                str(args.rollout_steps),
+                "--rollout-weight",
+                str(args.rollout_weight),
+                "--full-res-env-channels",
+                str(args.full_res_env_channels),
+                "--ema-decay",
+                str(args.ema_decay),
+                "--drop-path-rate",
+                str(args.drop_path_rate),
+                "--input-noise-std",
+                str(args.input_noise_std),
+                "--export-size",
+                str(args.export_size),
                 "--attention-heads",
                 str(args.attention_heads),
                 "--encoder-lr-mult",
@@ -306,6 +354,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 cmd.extend(["--hdf5-root", str(hdf5_root), "--pretrained"])
             if ctrl == "none":
                 cmd.extend(["--export-val-npz", str(val_npz)])
+            if args.use_physics_attention:
+                cmd.append("--use-physics-attention")
+            if args.use_advection:
+                cmd.append("--use-advection")
+            if args.no_reliability_gate:
+                cmd.append("--no-reliability-gate")
             if args.pretrain_hdf5_root is not None and args.pretrain_years and ctrl == "none":
                 cmd.extend(["--pretrain-hdf5-root", str(args.pretrain_hdf5_root), "--pretrain-years"])
                 cmd.extend(str(y) for y in args.pretrain_years)
@@ -332,13 +386,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     exported_npzs: list[Path] = []
     with log_path.open("a", encoding="utf-8") as log_f:
         merged: dict[tuple[str, str], tuple[dict[str, Any], Path | None]] = {}
-        if effective_gpus >= 2:
-            if len(backbones) >= 2:
+        if configs and effective_gpus >= 2 and len(configs) >= 2:
+            if len(backbones) >= 2 and not args.skip_controls:
                 q0 = [(primary_bb, "none"), (primary_bb, "constant"), (primary_bb, "shuffled")]
                 q1 = [(bb, "none") for bb in backbones[1:]]
             else:
-                q0 = [(primary_bb, "none")]
-                q1 = [(primary_bb, "constant"), (primary_bb, "shuffled")]
+                half = (len(configs) + 1) // 2
+                q0 = list(configs[:half])
+                q1 = list(configs[half:])
             _emit_line(
                 f"Dispatching Track 2 suite across 2 GPUs in parallel (workers={args.num_workers}, mmap={mmap_dir}, q0={q0}, q1={q1})\n",
                 log_f,
@@ -349,7 +404,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fut1 = pool.submit(_run_config_queue, q1, 1, log_f)
                 merged.update(fut0.result())
                 merged.update(fut1.result())
-        else:
+        elif configs:
             merged.update(_run_config_queue(configs, None, log_f))
 
         for backbone, ctrl in configs:
@@ -377,21 +432,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (primary_bb, "shuffled") in ap_by_key:
                 summary_lines.append(f"control_delta(none - shuffled)={r_none - ap_by_key[(primary_bb, 'shuffled')]:+.6f}\n")
 
-        # Full-resolution Fold-0 VAL Deep Ensemble evaluation across all trained ctrl=none backbones
+        # Full-resolution Fold-0 VAL Deep Ensemble evaluation across diverse ctrl=none / member runs
         dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
         ens_models: list[tuple[torch.nn.Module, float]] = []
         ens_members: list[str] = []
-        for bb in backbones:
-            w_path = args.out_root / f"fold0_{bb}_none" / f"best_fold0_{bb}_none_weights.pt"
-            if w_path.is_file() and (bb, "none") in merged:
-                rep_bb = merged[(bb, "none")][0]
-                n_heads = int(rep_bb.get("attention_heads", args.attention_heads))
-                m_bb = PhysicsGatedUTAEAR(
-                    WSTSUTAEARSpec(backbone_name=bb, pretrained=False, attention_heads=n_heads)
-                ).to(dev)
-                m_bb.load_state_dict(torch.load(w_path, map_location=dev, weights_only=True))
-                ens_models.append((m_bb, float(rep_bb.get("best_val_temperature", 1.0))))
-                ens_members.append(bb)
+        candidate_dirs: list[tuple[str, Path]] = []
+        if args.ensemble_member_dirs:
+            for d_path in args.ensemble_member_dirs:
+                candidate_dirs.append((d_path.name, d_path))
+                for npz_cand in sorted(d_path.glob("*.npz")):
+                    if npz_cand not in exported_npzs:
+                        exported_npzs.append(npz_cand)
+                for npz_cand in sorted(d_path.parent.glob(f"*{d_path.name}*.npz")):
+                    if npz_cand not in exported_npzs:
+                        exported_npzs.append(npz_cand)
+        else:
+            for bb in backbones:
+                candidate_dirs.append((bb, args.out_root / f"fold0_{bb}_none"))
+
+        for label_bb, m_dir in candidate_dirs:
+            rep_files = sorted(m_dir.glob("REPORT_fold0_*.json"))
+            w_files = sorted(m_dir.glob("best_fold0_*_weights.pt"))
+            if not w_files:
+                continue
+            w_path = w_files[0]
+            rep_bb: dict[str, Any]
+            if rep_files:
+                rep_bb = json.loads(rep_files[0].read_text(encoding="utf-8"))
+            elif (label_bb, "none") in merged:
+                rep_bb = merged[(label_bb, "none")][0]
+            else:
+                continue
+            subset_bb = str(rep_bb.get("feature_subset", args.feature_subset))
+            bb_name = str(rep_bb.get("backbone", label_bb))
+            spec_bb = spec_for_wsts_subset(
+                subset_bb,
+                backbone_name=bb_name,
+                pretrained=False,
+                attention_heads=int(rep_bb.get("attention_heads", args.attention_heads)),
+                rollout_steps=int(rep_bb.get("rollout_steps", args.rollout_steps)),
+                use_physics_attention=bool(rep_bb.get("use_physics_attention", args.use_physics_attention)),
+                use_advection=bool(rep_bb.get("use_advection", args.use_advection)),
+                use_reliability_gate=bool(rep_bb.get("use_reliability_gate", not args.no_reliability_gate)),
+                full_res_env_channels=int(rep_bb.get("full_res_env_channels", args.full_res_env_channels)),
+            )
+            m_bb = PhysicsGatedUTAEAR(spec_bb).to(dev)
+            m_bb.load_state_dict(torch.load(w_path, map_location=dev, weights_only=True))
+            ens_models.append((m_bb, float(rep_bb.get("best_val_temperature", 1.0))))
+            ens_members.append(f"{bb_name}:{subset_bb}" if label_bb == bb_name else label_bb)
 
         if len(ens_models) >= 2:
             if args.synthetic_smoke:
@@ -475,7 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "--out-dir",
                 str(t3_dir),
                 "--batch-size",
-                "32",
+                "16",
                 "--epochs",
                 "20",
             ]
