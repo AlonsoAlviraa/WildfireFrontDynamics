@@ -860,7 +860,8 @@ def evaluate_tiled128(
     cal_targets: list[np.ndarray] = []
     cal_kept = 0
     n_total = len(loader)
-    per_sample_budget = max(512, max_cal_pixels // max(1, n_total))
+    per_sample_budget = max(256, max_cal_pixels // max(1, n_total))
+    cal_cap = int(max_cal_pixels * 1.5)
 
     means_t = torch.from_numpy(means.astype(np.float32)).to(device) if means is not None else None
     stds_t = torch.from_numpy(stds.astype(np.float32)).to(device) if stds is not None else None
@@ -893,8 +894,9 @@ def evaluate_tiled128(
                 stds_t=stds_t,
                 ctrl_seed=1337 + idx,
             )
-            full_logits: torch.Tensor | None = None
             _, _, ch_in, height, width = inputs.shape
+            scene_stride = max(1, (int(height) * int(width)) // per_sample_budget)
+            full_logits: torch.Tensor | None = None
             if export_npz_path is not None:
                 full_logits = torch.zeros((1, 1, height, width), dtype=torch.float32)
 
@@ -907,10 +909,9 @@ def evaluate_tiled128(
                 acc.add(event_id, probs, t_np)
 
                 if fit_calibration:
-                    if cal_kept < max_cal_pixels:
-                        stride = max(1, tile_logits.size // per_sample_budget)
-                        l_sub = tile_logits[::stride].astype(np.float32)
-                        t_sub = t_np[::stride].astype(np.float32)
+                    if cal_kept < cal_cap:
+                        l_sub = tile_logits[::scene_stride].astype(np.float32)
+                        t_sub = t_np[::scene_stride].astype(np.float32)
                         cal_logits.append(l_sub)
                         cal_targets.append(t_sub)
                         cal_kept += int(l_sub.size)
@@ -1021,12 +1022,15 @@ def evaluate_ensemble_tiled128(
     cal_targets: list[np.ndarray] = []
     cal_kept = 0
     n_total = len(loader)
-    per_sample_budget = max(512, max_cal_pixels // max(1, n_total))
+    per_sample_budget = max(256, max_cal_pixels // max(1, n_total))
+    cal_cap = int(max_cal_pixels * 1.5)
     t_ev0 = time.perf_counter()
 
     try:
         for idx, batch in enumerate(loader):
             inputs, labels = batch[0], batch[1]
+            _, _, _, height, width = inputs.shape
+            scene_stride = max(1, (int(height) * int(width)) // per_sample_budget)
             event_id = (
                 ordered_event_id(loader, idx, expected_year=expected_year)
                 if expected_year is not None
@@ -1065,11 +1069,10 @@ def evaluate_ensemble_tiled128(
                 t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
                 acc_prob.add(event_id, probs_mean, t_np)
                 acc_logit.add(event_id, probs_from_logit, t_np)
-                if cal_kept < max_cal_pixels:
-                    stride = max(1, logits_from_prob.size // per_sample_budget)
-                    cal_logits_prob.append(logits_from_prob[::stride])
-                    cal_logits_logit.append(logits_mean[::stride])
-                    t_sub = t_np[::stride].astype(np.float32)
+                if cal_kept < cal_cap:
+                    cal_logits_prob.append(logits_from_prob[::scene_stride])
+                    cal_logits_logit.append(logits_mean[::scene_stride])
+                    t_sub = t_np[::scene_stride].astype(np.float32)
                     cal_targets.append(t_sub)
                     cal_kept += int(t_sub.size)
             if n_total >= 500 and (idx + 1) % 1000 == 0:
@@ -1574,6 +1577,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # Initialize EMA AFTER optional external pretraining so random weights never enter shadow
     ema = ModelEMA(model, decay=float(args.ema_decay))
     enc_mult = float(args.encoder_lr_mult)
+    if not model.pretrained_loaded and enc_mult < 1.0:
+        enc_mult = 1.0
     if abs(enc_mult - 1.0) > 1e-6:
         enc_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("encoder.")]
         other_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("encoder.")]

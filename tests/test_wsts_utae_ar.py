@@ -604,3 +604,79 @@ def test_feature_subsets_clean_focal_rollout2_and_cross_subset_ensemble(tmp_path
     )
     assert np.isfinite(float(ens_rep["micro_average_precision"]))
     assert np.isfinite(float(ens_rep["prob_mean_ap"])) and np.isfinite(float(ens_rep["logit_mean_ap"]))
+
+
+def test_gn_res18_sparse_calibration_and_rollout_bn_guard() -> None:
+    torch.manual_seed(11)
+    xb = torch.zeros(2, 5, 43, 64, 64)
+    xb[:, :, 39, 12:24, 12:24] = 1.0
+    yb = torch.zeros(2, 1, 64, 64)
+    yb[:, :, 12:26, 12:26] = 1.0
+
+    # (a) wsts_gn_res18 uses GroupNorm (zero BatchNorm2d), pretrained_loaded=False, and ensembles across families
+    gn_model = PhysicsGatedUTAEAR(
+        spec_for_wsts_subset("all", backbone_name="wsts_gn_res18", pretrained=True, rollout_steps=1)
+    )
+    assert gn_model.pretrained_loaded is False
+    assert len(gn_model.stage_indices) == 4
+    assert gn_model.dec4 is None
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in gn_model.modules())
+
+    gn_model.train()
+    out_gn = gn_model(xb, return_aux=True)
+    assert isinstance(out_gn, dict)
+    loss_gn = wsts_bce_tsdf_loss(
+        out_gn["logits"], yb, pos_weight=10.0, tsdf_pred=out_gn["tsdf"], tsdf_weight=0.02
+    )
+    loss_gn.backward()
+    assert torch.isfinite(loss_gn)
+
+    class _Simple43DS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            return xb[idx], yb[idx, 0]
+
+    loader = DataLoader(_Simple43DS(), batch_size=1, sampler=SequentialSampler(_Simple43DS()))
+    rep_gn = evaluate_tiled128(gn_model, loader, torch.device("cpu"), expected_year=None, tile_size=64)
+    assert np.isfinite(float(rep_gn["micro_average_precision"]))
+    assert 0.25 <= float(rep_gn["area_calibrated"]["temperature"]) <= 10.0
+
+    res18 = PhysicsGatedUTAEAR(spec_for_wsts_subset("all", backbone_name="resnet18", pretrained=False))
+    convnext = PhysicsGatedUTAEAR(spec_for_wsts_subset("all", backbone_name="convnext_tiny", pretrained=False))
+    ens_rep = evaluate_ensemble_tiled128(
+        [(gn_model, 1.0), (res18, 1.0), (convnext, 1.0)],
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        tile_size=64,
+        tta_views=1,
+    )
+    assert np.isfinite(float(ens_rep["micro_average_precision"]))
+
+    # (b) Sparse 0.3% prevalence calibration hits [0.85, 1.15] area_ratio and T* >= 0.25
+    rng = np.random.default_rng(23)
+    targets = np.zeros(100_000, dtype=np.float32)
+    targets[:300] = 1.0
+    logits = np.where(
+        targets > 0.5,
+        -1.2 + rng.normal(0.0, 0.4, size=targets.size),
+        -5.8 + rng.normal(0.0, 0.4, size=targets.size),
+    )
+    cal = calibrate_temperature_and_area_threshold(logits, targets, area_ratio_bounds=(0.85, 1.15))
+    assert cal["temperature"] >= 0.25 - 1e-6
+    assert 0.85 <= cal["area_ratio"] <= 1.15
+    assert cal["val_f1"] > 0.80
+
+    # (c) rollout_steps=2 freezes BatchNorm running stats on step >= 2 and restores .training
+    r2_model = PhysicsGatedUTAEAR(
+        spec_for_wsts_subset("veg", backbone_name="resnet18", pretrained=False, rollout_steps=2)
+    )
+    r2_model.train()
+    bns = [m for m in r2_model.modules() if isinstance(m, torch.nn.BatchNorm2d)]
+    assert len(bns) > 0
+    xb_veg = slice_wsts_feature_subset(xb, "veg")
+    _ = r2_model(xb_veg, rollout_steps=2, return_aux=True)
+    assert all(int(bn.num_batches_tracked.item()) == 1 for bn in bns)
+    assert all(bn.training is True for bn in bns)

@@ -255,6 +255,74 @@ class _ConvGRUCell(nn.Module):
         return (1.0 - z) * h + z * h_tilde
 
 
+class _NativeFeatureInfo:
+    """Minimal timm-compatible feature metadata for native GroupNorm encoders."""
+
+    def __init__(self, channels: list[int], reduction: list[int]) -> None:
+        self._channels = list(channels)
+        self._reduction = list(reduction)
+
+    def channels(self) -> list[int]:
+        return list(self._channels)
+
+    def reduction(self) -> list[int]:
+        return list(self._reduction)
+
+
+class _ReflectGNResBlock(nn.Module):
+    """Reflect-padded GroupNorm residual block (zero BatchNorm train/eval shift)."""
+
+    def __init__(self, in_ch: int, out_ch: int, *, stride: int = 1) -> None:
+        super().__init__()
+        self.conv1 = nn.Conv2d(
+            in_ch, out_ch, kernel_size=3, stride=stride, padding=1, padding_mode="reflect", bias=False
+        )
+        self.norm1 = nn.GroupNorm(_group_count(out_ch), out_ch)
+        self.act = nn.SiLU(inplace=True)
+        self.conv2 = nn.Conv2d(
+            out_ch, out_ch, kernel_size=3, stride=1, padding=1, padding_mode="reflect", bias=False
+        )
+        self.norm2 = nn.GroupNorm(_group_count(out_ch), out_ch)
+        self.skip: nn.Module = (
+            nn.Identity()
+            if (stride == 1 and in_ch == out_ch)
+            else nn.Sequential(
+                nn.Conv2d(in_ch, out_ch, kernel_size=1, stride=stride, bias=False),
+                nn.GroupNorm(_group_count(out_ch), out_ch),
+            )
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.act(self.norm1(self.conv1(x)))
+        out = self.norm2(self.conv2(out))
+        return self.act(out + self.skip(x))
+
+
+class _NativeGNRes18Encoder(nn.Module):
+    """Full-resolution GroupNorm ResNet-18-style encoder ([32, 64, 128, 256] at strides [1, 2, 4, 8])."""
+
+    def __init__(self, in_chans: int, base_channels: int = 32) -> None:
+        super().__init__()
+        c0, c1, c2, c3 = base_channels, base_channels * 2, base_channels * 4, base_channels * 8
+        self.feature_info = _NativeFeatureInfo([c0, c1, c2, c3], [1, 2, 4, 8])
+        self.stem = nn.Sequential(
+            nn.Conv2d(in_chans, c0, kernel_size=3, padding=1, padding_mode="reflect", bias=False),
+            nn.GroupNorm(_group_count(c0), c0),
+            nn.SiLU(inplace=True),
+        )
+        self.stage0 = nn.Sequential(_ReflectGNResBlock(c0, c0), _ReflectGNResBlock(c0, c0))
+        self.stage1 = nn.Sequential(_ReflectGNResBlock(c0, c1, stride=2), _ReflectGNResBlock(c1, c1))
+        self.stage2 = nn.Sequential(_ReflectGNResBlock(c1, c2, stride=2), _ReflectGNResBlock(c2, c2))
+        self.stage3 = nn.Sequential(_ReflectGNResBlock(c2, c3, stride=2), _ReflectGNResBlock(c3, c3))
+
+    def forward(self, x: torch.Tensor) -> list[torch.Tensor]:
+        f0 = self.stage0(self.stem(x))
+        f1 = self.stage1(f0)
+        f2 = self.stage2(f1)
+        f3 = self.stage3(f2)
+        return [f0, f1, f2, f3]
+
+
 class _DecoderStage(nn.Module):
     def __init__(self, in_ch: int, skip_ch: int, out_ch: int, *, use_shearlet: bool = False) -> None:
         super().__init__()
@@ -422,6 +490,9 @@ class PhysicsGatedUTAEAR(nn.Module):
         allow_offline_fallback: bool,
         drop_path_rate: float = 0.0,
     ) -> tuple[Any, bool]:
+        if name.lower() in {"wsts_gn_res18", "gn_res18"}:
+            return _NativeGNRes18Encoder(in_chans=in_chans, base_channels=32), False
+
         def _create(is_pre: bool) -> Any:
             try:
                 return timm.create_model(
@@ -653,16 +724,27 @@ class PhysicsGatedUTAEAR(nn.Module):
             cur_seq = observations
             af_ch = int(self.spec.active_fire_channel)
             af_cont_ch = self.spec.active_fire_cont_channel
-            for _ in range(1, steps_out):
-                # Autoregressive causal mask feedback: shift window forward and insert predicted probability
-                next_frame = cur_seq[:, -1:].clone()
-                next_frame[:, 0, af_ch] = torch.sigmoid(seq_logits[-1][:, 0])
-                if af_cont_ch is not None and 0 <= int(af_cont_ch) < next_frame.shape[2]:
-                    next_frame[:, 0, int(af_cont_ch)] = 0.0
-                cur_seq = torch.cat((cur_seq[:, 1:], next_frame), dim=1)
-                step_logits, step_tsdf, _ = self._encode_single(cur_seq, control_seed=control_seed)
-                seq_logits.append(step_logits)
-                seq_tsdf.append(step_tsdf)
+            bn_states = [
+                (mod, mod.training)
+                for mod in self.modules()
+                if isinstance(mod, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm))
+            ]
+            try:
+                for bn_mod, _ in bn_states:
+                    bn_mod.eval()
+                for _ in range(1, steps_out):
+                    # Autoregressive causal mask feedback: shift window forward and insert predicted probability
+                    next_frame = cur_seq[:, -1:].clone()
+                    next_frame[:, 0, af_ch] = torch.sigmoid(seq_logits[-1][:, 0])
+                    if af_cont_ch is not None and 0 <= int(af_cont_ch) < next_frame.shape[2]:
+                        next_frame[:, 0, int(af_cont_ch)] = 0.0
+                    cur_seq = torch.cat((cur_seq[:, 1:], next_frame), dim=1)
+                    step_logits, step_tsdf, _ = self._encode_single(cur_seq, control_seed=control_seed)
+                    seq_logits.append(step_logits)
+                    seq_tsdf.append(step_tsdf)
+            finally:
+                for bn_mod, was_training in bn_states:
+                    bn_mod.train(was_training)
             out["rollout_logits"] = torch.stack(seq_logits, dim=1)
             out["rollout_tsdf"] = torch.stack(seq_tsdf, dim=1)
         return out
@@ -773,16 +855,32 @@ def calibrate_temperature_and_area_threshold(
         loss = np.maximum(scaled, 0.0) - scaled * targets + np.log1p(np.exp(-np.abs(scaled)))
         return float(loss.mean())
 
-    opt = minimize_scalar(nll, bounds=(math.log(0.1), math.log(10.0)), method="bounded")
+    opt = minimize_scalar(nll, bounds=(math.log(0.25), math.log(10.0)), method="bounded")
     temp_star = float(math.exp(opt.x))
     probs = 1.0 / (1.0 + np.exp(-np.clip(logits / temp_star, -40.0, 40.0)))
 
     total_pos = float(targets.sum())
     low_r, high_r = area_ratio_bounds
+    pos_rate = total_pos / float(targets.size)
+    base_taus = np.linspace(0.05, 0.95, 91)
+    quantile_taus = np.array(
+        [
+            float(
+                np.clip(
+                    np.quantile(probs, min(1.0, max(0.0, 1.0 - float(r) * pos_rate))),
+                    1e-6,
+                    1.0 - 1e-6,
+                )
+            )
+            for r in np.linspace(low_r, high_r, 31)
+        ],
+        dtype=np.float64,
+    )
+    candidate_taus = np.unique(np.concatenate((base_taus, quantile_taus)))
     best_constrained = (-1.0, 0.5, 0.0, 0.0, 1.0)
     best_fallback = (float("inf"), 0.5, 0.0, 0.0, 1.0)
 
-    for tau in np.linspace(0.05, 0.95, 37):
+    for tau in candidate_taus:
         pred = probs >= tau
         pred_area = float(pred.sum())
         area_ratio = pred_area / total_pos
