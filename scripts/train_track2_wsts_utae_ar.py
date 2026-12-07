@@ -51,6 +51,7 @@ from wildfire_front.ml.wsts_utae_ar_physics import (
     PhysicsGatedUTAEAR,
     WSTSUTAEARSpec,
     calibrate_temperature_and_area_threshold,
+    wsts_bce_tsdf_loss,
     wsts_focal_dice_tsdf_loss,
 )
 
@@ -138,6 +139,9 @@ def expand_wsts_23_to_43(
     m_t[:, keep_raw] = 0.0
     s_t[:, keep_raw] = 1.0
     x_norm = torch.nan_to_num((x_sine - m_t) / s_t, nan=0.0)
+    # Zero out standardized continuous active fire (ch 22 -> ch 38) where no fire occurred (af_raw <= 0)
+    af_norm = torch.where(binary_af > 0.5, x_norm[:, -1:], torch.zeros_like(x_norm[:, -1:]))
+    x_norm = torch.clamp(torch.cat((x_norm[:, :-1], af_norm), dim=1), -10.0, 10.0)
 
     expanded = torch.cat((x_norm[:, :16], one_hot, x_norm[:, 17:], binary_af, degree_cos), dim=1)
     return torch.nan_to_num(expanded, nan=0.0).numpy()
@@ -176,6 +180,8 @@ def expand_wsts_23_to_43_torch(
     m_v[:, :, [7, 13, 16, 19]] = 0.0
     s_v[:, :, [7, 13, 16, 19]] = 1.0
     x_norm = torch.nan_to_num((x_sine - m_v) / s_v, nan=0.0)
+    af_norm = torch.where(binary_af > 0.5, x_norm[:, :, -1:], torch.zeros_like(x_norm[:, :, -1:]))
+    x_norm = torch.clamp(torch.cat((x_norm[:, :, :-1], af_norm), dim=2), -10.0, 10.0)
 
     expanded = torch.cat((x_norm[:, :, :16], one_hot, x_norm[:, :, 17:], binary_af, degree_cos), dim=2)
     return torch.nan_to_num(expanded, nan=0.0)
@@ -239,7 +245,7 @@ def compute_fold_stats_and_pos_weight(
     """Compute (and cache) fold-local channel mean/std and inverse positive weight in one vectorized pass."""
     sorted_years = [int(y) for y in sorted(train_years)]
     target_cache_dir = cache_dir if cache_dir is not None else hdf5_root
-    cache_path = target_cache_dir / f".wsts_fold_stats_{'_'.join(str(y) for y in sorted_years)}.json"
+    cache_path = target_cache_dir / f".wsts_fold_stats_v2_{'_'.join(str(y) for y in sorted_years)}.json"
 
     year_files: list[Path] = []
     for year in sorted_years:
@@ -280,7 +286,10 @@ def compute_fold_stats_and_pos_weight(
             continue
         saw_23 = True
         sub = arr[:, :, ::2, ::2] if arr.size > 5_000_000 else arr
-        fin = np.isfinite(sub)
+        fin = np.isfinite(sub).copy()
+        # Channel 22 (continuous fire hour): compute stats strictly over active detections (> 0)
+        # so 99.9% zero background does not collapse std and amplify active detections to +45 sigma.
+        fin[:, 22] = fin[:, 22] & (sub[:, 22] > 0.0)
         clean = np.where(fin, sub, 0.0)
         sum_c += clean.sum(axis=(0, 2, 3), dtype=np.float64)
         sum_sq += np.square(clean, dtype=np.float64).sum(axis=(0, 2, 3))
@@ -298,6 +307,9 @@ def compute_fold_stats_and_pos_weight(
         means_d = np.divide(sum_c, np.maximum(cnt_c, 1))
         vars_d = np.maximum(np.divide(sum_sq, np.maximum(cnt_c, 1)) - np.square(means_d), 1e-6)
         stds_d = np.sqrt(vars_d)
+        if cnt_c[22] == 0:
+            means_d[22] = 0.0
+            stds_d[22] = 1.0
         for ch_keep in (7, 13, 16, 19):
             means_d[ch_keep] = 0.0
             stds_d[ch_keep] = 1.0
@@ -883,8 +895,10 @@ def evaluate_ensemble_tiled128(
         m.eval()
     means_t = torch.from_numpy(means.astype(np.float32)).to(device) if means is not None else None
     stds_t = torch.from_numpy(stds.astype(np.float32)).to(device) if stds is not None else None
-    acc = EventAPAccumulator()
-    cal_logits: list[np.ndarray] = []
+    acc_prob = EventAPAccumulator()
+    acc_logit = EventAPAccumulator()
+    cal_logits_prob: list[np.ndarray] = []
+    cal_logits_logit: list[np.ndarray] = []
     cal_targets: list[np.ndarray] = []
     cal_kept = 0
     n_total = len(loader)
@@ -913,23 +927,32 @@ def evaluate_ensemble_tiled128(
                 )
                 for m, _ in models_and_temps
             ]
+            n_models = float(len(models_and_temps))
             for tile_i, (top, left, vh, vw, _) in enumerate(preds_per_model[0]):
                 prob_sum = np.zeros((vh * vw,), dtype=np.float64)
+                logit_sum = np.zeros((vh * vw,), dtype=np.float64)
                 for m_idx, (_, temp_m) in enumerate(models_and_temps):
-                    lg_m = preds_per_model[m_idx][tile_i][4].ravel()
+                    lg_m = preds_per_model[m_idx][tile_i][4].ravel().astype(np.float64)
                     t_safe = max(1e-3, float(temp_m))
-                    prob_sum += 1.0 / (1.0 + np.exp(-np.clip(lg_m / t_safe, -40.0, 40.0)))
-                probs = np.clip(prob_sum / float(len(models_and_temps)), 1e-6, 1.0 - 1e-6)
-                ens_logit = np.log(probs / (1.0 - probs)).astype(np.float32)
+                    scaled_m = np.clip(lg_m / t_safe, -40.0, 40.0)
+                    logit_sum += scaled_m
+                    prob_sum += 1.0 / (1.0 + np.exp(-scaled_m))
+                probs_mean = np.clip(prob_sum / n_models, 1e-6, 1.0 - 1e-6).astype(np.float32)
+                logits_from_prob = np.log(probs_mean / (1.0 - probs_mean)).astype(np.float32)
+                logits_mean = np.clip(logit_sum / n_models, -40.0, 40.0).astype(np.float32)
+                probs_from_logit = np.clip(
+                    1.0 / (1.0 + np.exp(-logits_mean)), 1e-6, 1.0 - 1e-6
+                ).astype(np.float32)
                 t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
-                acc.add(event_id, probs, t_np)
+                acc_prob.add(event_id, probs_mean, t_np)
+                acc_logit.add(event_id, probs_from_logit, t_np)
                 if cal_kept < max_cal_pixels:
-                    stride = max(1, ens_logit.size // per_sample_budget)
-                    l_sub = ens_logit[::stride]
+                    stride = max(1, logits_from_prob.size // per_sample_budget)
+                    cal_logits_prob.append(logits_from_prob[::stride])
+                    cal_logits_logit.append(logits_mean[::stride])
                     t_sub = t_np[::stride].astype(np.float32)
-                    cal_logits.append(l_sub)
                     cal_targets.append(t_sub)
-                    cal_kept += int(l_sub.size)
+                    cal_kept += int(t_sub.size)
             if n_total >= 500 and (idx + 1) % 1000 == 0:
                 print(
                     f"[Track2 Ensemble Eval] {idx + 1}/{n_total} elapsed={time.perf_counter() - t_ev0:.1f}s",
@@ -939,14 +962,28 @@ def evaluate_ensemble_tiled128(
         for (m, _), wt in zip(models_and_temps, was_training, strict=True):
             m.train(wt)
 
-    ap_report = acc.finish()
+    rep_prob = acc_prob.finish()
+    rep_logit = acc_logit.finish()
+    prob_ap = float(rep_prob["micro_average_precision"])
+    logit_ap = float(rep_logit["micro_average_precision"])
+    if logit_ap > prob_ap:
+        blend_mode = "logit_mean"
+        ap_report = rep_logit
+        chosen_cal_logits = cal_logits_logit
+    else:
+        blend_mode = "prob_mean"
+        ap_report = rep_prob
+        chosen_cal_logits = cal_logits_prob
+    ap_report["prob_mean_ap"] = prob_ap
+    ap_report["logit_mean_ap"] = logit_ap
+    ap_report["ensemble_blend_mode"] = blend_mode
     cal: dict[str, Any] = (
         dict(
             calibrate_temperature_and_area_threshold(
-                np.concatenate(cal_logits), np.concatenate(cal_targets)
+                np.concatenate(chosen_cal_logits), np.concatenate(cal_targets)
             )
         )
-        if cal_logits
+        if chosen_cal_logits
         else {"temperature": 1.0, "threshold": 0.5, "val_f1": 0.0, "val_iou": 0.0, "area_ratio": 1.0}
     )
     cal["calibration_fitted_on"] = "val"
@@ -1083,12 +1120,22 @@ def _make_train_loader(
     pin_memory: bool,
     num_workers: int = 0,
 ) -> DataLoader[Any]:
-    if isinstance(ds, WSTSHDF5Dataset):
+    if isinstance(ds, WSTSHDF5Dataset) and ds.mmap_dir is None:
         sampler = FirePoolSampler(ds.index_map, pool_fires=pool_fires, seed=seed)
         return DataLoader(
             ds,
             batch_size=batch_size,
             sampler=sampler,
+            num_workers=num_workers,
+            worker_init_fn=_wsts_worker_init if num_workers > 0 else None,
+            persistent_workers=(num_workers > 0),
+            pin_memory=pin_memory,
+        )
+    if isinstance(ds, WSTSHDF5Dataset):
+        return DataLoader(
+            ds,
+            batch_size=batch_size,
+            shuffle=True,
             num_workers=num_workers,
             worker_init_fn=_wsts_worker_init if num_workers > 0 else None,
             persistent_workers=(num_workers > 0),
@@ -1124,7 +1171,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--pretrain-epochs", type=int, default=3)
+    parser.add_argument("--loss-mode", choices=("bce_tsdf", "focal_dice_tsdf"), default="bce_tsdf")
+    parser.add_argument("--bce-pos-weight", type=float, default=10.0)
+    parser.add_argument("--tsdf-weight", type=float, default=0.05)
+    parser.add_argument("--attention-heads", type=int, default=16)
+    parser.add_argument("--bottleneck-dropout", type=float, default=0.05)
+    parser.add_argument("--input-noise-std", type=float, default=0.01)
+    parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--eval-every", type=int, default=3)
+    parser.add_argument("--eval-start", type=int, default=4)
     parser.add_argument("--num-workers", type=int, default=-1)
     parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
     parser.add_argument("--mmap-dir", type=Path, default=None)
@@ -1247,12 +1302,40 @@ def main(argv: Sequence[str] | None = None) -> int:
         WSTSUTAEARSpec(
             backbone_name=args.backbone,
             pretrained=bool(args.pretrained and not args.synthetic_smoke),
+            attention_heads=int(args.attention_heads),
             drop_path_rate=args.drop_path_rate,
+            bottleneck_dropout=float(args.bottleneck_dropout),
+            input_noise_std=float(args.input_noise_std),
             control_mode=args.control_mode,
         )
     ).to(device)
     last_ckpt_path = args.out_dir / f"last_fold{args.fold_id}_{args.backbone}_{args.control_mode}.pt"
     can_resume = args.resume and last_ckpt_path.is_file()
+
+    def _compute_loss(
+        logits_t: torch.Tensor,
+        target_t: torch.Tensor,
+        *,
+        focal_pos_w: float,
+        tsdf_p: torch.Tensor | None = None,
+        tsdf_t: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if args.loss_mode == "bce_tsdf":
+            return wsts_bce_tsdf_loss(
+                logits_t,
+                target_t,
+                pos_weight=float(args.bce_pos_weight),
+                tsdf_pred=tsdf_p,
+                tsdf_target=tsdf_t,
+                tsdf_weight=float(args.tsdf_weight),
+            )
+        return wsts_focal_dice_tsdf_loss(
+            logits_t,
+            target_t,
+            positive_class_weight=focal_pos_w,
+            tsdf_pred=tsdf_p,
+            tsdf_target=tsdf_t,
+        )
 
     # Optional external multi-year pretraining (strictly disjoint from fold val & test years)
     if args.pretrain_hdf5_root is not None and args.pretrain_years and not args.synthetic_smoke and not can_resume:
@@ -1292,7 +1375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                     out = model(xb, return_aux=True, control_seed=args.seed + p_ep * 1000 + b_idx)
                     assert isinstance(out, dict)
-                    loss = wsts_focal_dice_tsdf_loss(out["logits"], yb, positive_class_weight=pt_pos_w)
+                    loss = _compute_loss(out["logits"], yb, focal_pos_w=pt_pos_w)
                 scaler.scale(loss).backward()
                 scaler.unscale_(pt_opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
@@ -1308,7 +1391,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Initialize EMA AFTER optional external pretraining so random weights never enter shadow
     ema = ModelEMA(model, decay=0.999)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    enc_mult = float(args.encoder_lr_mult)
+    if abs(enc_mult - 1.0) > 1e-6:
+        enc_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("encoder.")]
+        other_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("encoder.")]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": enc_params, "lr": args.lr * enc_mult},
+                {"params": other_params, "lr": args.lr},
+            ],
+            weight_decay=args.weight_decay,
+        )
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     total_steps = max(1, args.epochs * len(train_loader))
     warmup_steps = min(total_steps - 1, max(0, int(args.warmup_epochs) * len(train_loader)))
 
@@ -1401,12 +1496,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 out = model(xb, return_aux=True, control_seed=args.seed + epoch * 1000 + b_idx)
                 assert isinstance(out, dict)
-                loss = wsts_focal_dice_tsdf_loss(
+                loss = _compute_loss(
                     out["logits"],
                     yb,
-                    positive_class_weight=pos_weight,
-                    tsdf_pred=out["tsdf"],
-                    tsdf_target=tsdf_tgt,
+                    focal_pos_w=pos_weight,
+                    tsdf_p=out["tsdf"],
+                    tsdf_t=tsdf_tgt,
                 )
             if not torch.isfinite(loss):
                 optimizer.zero_grad(set_to_none=True)
@@ -1446,7 +1541,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         train_sec = t_train_end - t0
 
         eval_every = max(1, int(args.eval_every))
-        do_eval = epoch == 1 or epoch % eval_every == 0 or epoch == args.epochs
+        eval_start = max(1, int(args.eval_start))
+        do_eval = (
+            (epoch == args.epochs)
+            or (epoch >= eval_start and epoch % eval_every == 0)
+            or (args.epochs <= 5 and epoch == 1)
+        )
         do_ema = do_eval and (epoch == args.epochs or (args.epochs >= 6 and epoch >= (args.epochs * 2) // 3))
 
         if do_eval:
@@ -1527,6 +1627,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "fold_id": args.fold_id,
                     "mode": args.mode,
                     "backbone": args.backbone,
+                    "attention_heads": int(args.attention_heads),
+                    "loss_mode": args.loss_mode,
+                    "bce_pos_weight": float(args.bce_pos_weight),
                     "pretrained_loaded": bool(model.pretrained_loaded),
                     "control_mode": args.control_mode,
                     "best_epoch": epoch,

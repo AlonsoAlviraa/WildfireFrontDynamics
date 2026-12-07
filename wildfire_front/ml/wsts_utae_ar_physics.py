@@ -42,11 +42,14 @@ from wildfire_front.ml.physics_controls import (
 from wildfire_front.ml.wsts_res18_utae import alpha_balanced_focal_loss
 
 WSTS_ACTIVE_FIRE_CHANNEL = 39
+WSTS_WIND_SPEED_CH = 6
 WSTS_WIND_SINE_CH = 7
-WSTS_WIND_COSINE_CH = 40
+WSTS_SLOPE_CH = 12
 WSTS_ASPECT_SINE_CH = 13
-WSTS_ASPECT_COSINE_CH = 41
+WSTS_FORECAST_WIND_SPEED_CH = 34
 WSTS_FORECAST_WIND_SINE_CH = 35
+WSTS_WIND_COSINE_CH = 40
+WSTS_ASPECT_COSINE_CH = 41
 WSTS_FORECAST_WIND_COSINE_CH = 42
 
 
@@ -174,15 +177,17 @@ class PhysicsGatedUTAEAR(nn.Module):
         super().__init__()
         self.spec = spec
         c_fire = spec.decoder_base_channels // 2
-        # Crisp active-fire modality stem: ch39, temporal delta, local gradient proxy -> C_fire
+        # Crisp active-fire modality stem: ch39, temporal deltas, + upwind/upslope advected masks -> C_fire
         self.fire_stem = nn.Sequential(
-            nn.Conv2d(3, c_fire, kernel_size=3, padding=1, bias=False),
+            nn.Conv2d(5, c_fire, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_group_count(c_fire), c_fire),
             nn.SiLU(inplace=True),
             nn.Conv2d(c_fire, c_fire, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_group_count(c_fire), c_fire),
             nn.SiLU(inplace=True),
         )
+        self.adv_wind_raw = nn.Parameter(torch.tensor(0.5))
+        self.adv_slope_raw = nn.Parameter(torch.tensor(0.2))
 
         encoder_mod, self.pretrained_loaded = self._build_timm_backbone(
             spec.backbone_name,
@@ -195,23 +200,31 @@ class PhysicsGatedUTAEAR(nn.Module):
         enc_channels: list[int] = list(encoder_mod.feature_info.channels())
         if len(enc_channels) < 4:
             raise ValueError(f"Expected >=4 feature stages from {spec.backbone_name}, got {enc_channels}")
-        self.stage_indices = (0, 1, 2, 3)
+        self.stage_indices: tuple[int, ...] = (
+            (0, 1, 2, 3, 4) if len(enc_channels) >= 5 else (0, 1, 2, 3)
+        )
         reductions = list(encoder_mod.feature_info.reduction())
         self.physics_stage = 1 if (len(reductions) > 1 and int(reductions[0]) < 4) else 0
 
-        excluded_noise = set(range(16, 33)) | {7, 13, 35, 39, 40, 41, 42}
+        excluded_noise = set(range(16, 33)) | {7, 13, 35, 38, 39, 40, 41, 42}
         cont_mask = torch.tensor(
             [ch_i not in excluded_noise for ch_i in range(spec.input_channels)],
             dtype=torch.bool,
         ).view(1, 1, spec.input_channels, 1, 1)
         self.register_buffer("cont_noise_mask", cont_mask, persistent=False)
 
-        s0, s1, s2, s3 = (enc_channels[i] for i in self.stage_indices)
-        d_b = min(s3, 256)
+        stage_chs = [enc_channels[i] for i in self.stage_indices]
+        deep_ch = stage_chs[-1]
+        d_b = min(deep_ch, 256)
         self.bottleneck_in: nn.Module = (
-            nn.Conv2d(s3, d_b, kernel_size=1, bias=False) if s3 != d_b else nn.Identity()
+            nn.Conv2d(deep_ch, d_b, kernel_size=1, bias=False) if deep_ch != d_b else nn.Identity()
         )
-        self.ltae = RelativeLTAE2d(d_b, num_heads=spec.attention_heads, max_steps=max(16, spec.history_steps))
+        ltae_heads = (
+            spec.attention_heads
+            if d_b % spec.attention_heads == 0
+            else _group_count(d_b, spec.attention_heads)
+        )
+        self.ltae = RelativeLTAE2d(d_b, num_heads=ltae_heads, max_steps=max(16, spec.history_steps))
         self.convgru = _ConvGRUCell(d_b, d_b)
         self.ar_step = nn.Sequential(
             nn.Conv2d(d_b, d_b, kernel_size=3, padding=1, bias=False),
@@ -221,7 +234,7 @@ class PhysicsGatedUTAEAR(nn.Module):
         self.bottleneck_drop = nn.Dropout2d(spec.bottleneck_dropout)
 
         # Physics directional conditioning aligned to stride-4 (32x32 on 128px tiles, +-3 km)
-        phys_ch = s1 if self.physics_stage == 1 else s0
+        phys_ch = stage_chs[self.physics_stage]
         self.dual_gate: FireConditionedDualStreamGate | None
         self.wcab: DirectionalAttentionBias | None
         self.scab: DirectionalAttentionBias | None
@@ -235,11 +248,24 @@ class PhysicsGatedUTAEAR(nn.Module):
             self.wcab = None
             self.scab = None
 
-        self.dec3 = _DecoderStage(d_b, s2, max(64, d_b // 2), use_shearlet=spec.use_shearlet)
-        c_dec3 = max(64, d_b // 2)
-        self.dec2 = _DecoderStage(c_dec3, s1, max(48, c_dec3 // 2), use_shearlet=False)
-        c_dec2 = max(48, c_dec3 // 2)
-        self.dec1 = _DecoderStage(c_dec2, s0, spec.decoder_base_channels, use_shearlet=False)
+        self.dec4: _DecoderStage | None
+        if len(stage_chs) == 5:
+            s0, s1, s2, s3, _ = stage_chs
+            c_dec4 = max(128, d_b // 2)
+            c_dec3 = max(64, c_dec4 // 2)
+            c_dec2 = max(48, c_dec3 // 2)
+            self.dec4 = _DecoderStage(d_b, s3, c_dec4, use_shearlet=spec.use_shearlet)
+            self.dec3 = _DecoderStage(c_dec4, s2, c_dec3, use_shearlet=False)
+            self.dec2 = _DecoderStage(c_dec3, s1, c_dec2, use_shearlet=False)
+            self.dec1 = _DecoderStage(c_dec2, s0, spec.decoder_base_channels, use_shearlet=False)
+        else:
+            s0, s1, s2, _ = stage_chs
+            c_dec3 = max(64, d_b // 2)
+            c_dec2 = max(48, c_dec3 // 2)
+            self.dec4 = None
+            self.dec3 = _DecoderStage(d_b, s2, c_dec3, use_shearlet=spec.use_shearlet)
+            self.dec2 = _DecoderStage(c_dec3, s1, c_dec2, use_shearlet=False)
+            self.dec1 = _DecoderStage(c_dec2, s0, spec.decoder_base_channels, use_shearlet=False)
         self.full_refine = nn.Sequential(
             nn.Conv2d(spec.decoder_base_channels + c_fire, spec.decoder_base_channels, kernel_size=3, padding=1, bias=False),
             nn.GroupNorm(_group_count(spec.decoder_base_channels), spec.decoder_base_channels),
@@ -297,6 +323,38 @@ class PhysicsGatedUTAEAR(nn.Module):
         weights = torch.softmax(torch.log(attn_up.clamp_min(1e-6)), dim=1).to(dtype=feat_seq.dtype).unsqueeze(2)
         return (weights * feat_seq).sum(dim=1)
 
+    @staticmethod
+    def _advect_fire(fire_mask: torch.Tensor, disp_px: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Differentiable upwind/downslope semi-Lagrangian advection at 1x and 2x pixel displacement."""
+        batch, _, height, width = fire_mask.shape
+        with torch.amp.autocast(fire_mask.device.type, enabled=False):
+            fm_f = fire_mask.float()
+            disp_f = disp_px.float()
+            xs = torch.linspace(
+                -1.0 + 1.0 / float(width),
+                1.0 - 1.0 / float(width),
+                width,
+                device=fire_mask.device,
+                dtype=torch.float32,
+            )
+            ys = torch.linspace(
+                -1.0 + 1.0 / float(height),
+                1.0 - 1.0 / float(height),
+                height,
+                device=fire_mask.device,
+                dtype=torch.float32,
+            )
+            base_y, base_x = torch.meshgrid(ys, xs, indexing="ij")
+            sx = disp_f[:, 0] * (2.0 / float(width))
+            sy = disp_f[:, 1] * (2.0 / float(height))
+            base_xb = base_x.unsqueeze(0).expand(batch, -1, -1)
+            base_yb = base_y.unsqueeze(0).expand(batch, -1, -1)
+            grid1 = torch.stack((base_xb - sx, base_yb - sy), dim=-1)
+            grid2 = torch.stack((base_xb - 2.0 * sx, base_yb - 2.0 * sy), dim=-1)
+            adv1 = functional.grid_sample(fm_f, grid1, mode="bilinear", padding_mode="zeros", align_corners=False)
+            adv2 = functional.grid_sample(fm_f, grid2, mode="bilinear", padding_mode="zeros", align_corners=False)
+        return adv1.to(dtype=fire_mask.dtype), adv2.to(dtype=fire_mask.dtype)
+
     def _encode_single(
         self,
         observations: torch.Tensor,
@@ -334,14 +392,42 @@ class PhysicsGatedUTAEAR(nn.Module):
             else fire_cur
         )
         fire_old = obs_in[:, 0, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
-        fire_feats = self.fire_stem(torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old), dim=1))
+
+        w_obs = -sincos_pairs_to_xy_vector(last_frame, WSTS_WIND_SINE_CH, WSTS_WIND_COSINE_CH)
+        w_fc = -sincos_pairs_to_xy_vector(
+            last_frame, WSTS_FORECAST_WIND_SINE_CH, WSTS_FORECAST_WIND_COSINE_CH
+        )
+        slope_up = -sincos_pairs_to_xy_vector(last_frame, WSTS_ASPECT_SINE_CH, WSTS_ASPECT_COSINE_CH)
+        w_sp_obs = torch.sigmoid(last_frame[:, WSTS_WIND_SPEED_CH : WSTS_WIND_SPEED_CH + 1])
+        w_sp_fc = torch.sigmoid(last_frame[:, WSTS_FORECAST_WIND_SPEED_CH : WSTS_FORECAST_WIND_SPEED_CH + 1])
+        s_mag = torch.sigmoid(last_frame[:, WSTS_SLOPE_CH : WSTS_SLOPE_CH + 1])
+
+        wind_vec = apply_physics_control(
+            0.5 * (w_obs * w_sp_obs + w_fc * w_sp_fc), self.spec.control_mode, seed=control_seed
+        )
+        slope_vec = apply_physics_control(slope_up * s_mag, self.spec.control_mode, seed=control_seed + 19)
+
+        if self.spec.use_physics_attention:
+            disp_px = 4.0 * torch.tanh(
+                functional.softplus(self.adv_wind_raw) * wind_vec
+                + functional.softplus(self.adv_slope_raw) * slope_vec
+            )
+            adv1, adv2 = self._advect_fire(fire_cur, disp_px)
+        else:
+            adv1 = torch.zeros_like(fire_cur)
+            adv2 = adv1
+
+        fire_feats = self.fire_stem(
+            torch.cat((fire_cur, fire_cur - fire_prev, fire_cur - fire_old, adv1, adv2), dim=1)
+        )
 
         flat = obs_in.reshape(batch * steps, channels, height, width)
         raw_feats = self.encoder(flat)
         feats = [raw_feats[idx].reshape(batch, steps, *raw_feats[idx].shape[1:]) for idx in self.stage_indices]
 
-        b_seq = self.bottleneck_in(feats[3].reshape(batch * steps, *feats[3].shape[2:])).reshape(
-            batch, steps, -1, *feats[3].shape[3:]
+        deep_seq = feats[-1]
+        b_seq = self.bottleneck_in(deep_seq.reshape(batch * steps, *deep_seq.shape[2:])).reshape(
+            batch, steps, -1, *deep_seq.shape[3:]
         )
         fused_b, attn = self.ltae(b_seq)
         h_state = torch.zeros_like(fused_b)
@@ -349,24 +435,12 @@ class PhysicsGatedUTAEAR(nn.Module):
             h_state = self.convgru(b_seq[:, t], h_state)
         bottleneck = self.bottleneck_drop(fused_b + self.ar_step(h_state))
 
-        s2 = self._temporal_pool_skip(feats[2], attn)
-        s1 = self._temporal_pool_skip(feats[1], attn)
-        s0 = self._temporal_pool_skip(feats[0], attn)
+        skips = [self._temporal_pool_skip(feats[i], attn) for i in range(len(feats) - 1)]
 
-        phys_feat = s1 if self.physics_stage == 1 else s0
+        phys_feat = skips[self.physics_stage]
         if self.spec.use_physics_attention and self.dual_gate is not None:
             assert self.wcab is not None and self.scab is not None
             hp, wp = phys_feat.shape[-2:]
-            w_obs = sincos_pairs_to_xy_vector(last_frame, WSTS_WIND_SINE_CH, WSTS_WIND_COSINE_CH)
-            w_fc = sincos_pairs_to_xy_vector(
-                last_frame, WSTS_FORECAST_WIND_SINE_CH, WSTS_FORECAST_WIND_COSINE_CH
-            )
-            wind_vec = 0.5 * (w_obs + w_fc)
-            slope_vec = sincos_pairs_to_xy_vector(last_frame, WSTS_ASPECT_SINE_CH, WSTS_ASPECT_COSINE_CH)
-
-            wind_vec = apply_physics_control(wind_vec, self.spec.control_mode, seed=control_seed)
-            slope_vec = apply_physics_control(slope_vec, self.spec.control_mode, seed=control_seed + 19)
-
             wind_ds = functional.interpolate(wind_vec, size=(hp, wp), mode="bilinear", align_corners=False)
             slope_ds = functional.interpolate(slope_vec, size=(hp, wp), mode="bilinear", align_corners=False)
             fire_ds = functional.adaptive_max_pool2d(fire_cur, (hp, wp))
@@ -374,14 +448,12 @@ class PhysicsGatedUTAEAR(nn.Module):
             phys_feat = self.dual_gate(phys_feat, fire_ds)
             phys_feat = self.wcab(phys_feat, wind_ds)
             phys_feat = self.scab(phys_feat, slope_ds)
-        if self.physics_stage == 1:
-            s1 = phys_feat
-        else:
-            s0 = phys_feat
+        skips[self.physics_stage] = phys_feat
 
-        d3 = self.dec3(bottleneck, s2)
-        d2 = self.dec2(d3, s1)
-        d1 = self.dec1(d2, s0)
+        d = self.dec4(bottleneck, skips[3]) if self.dec4 is not None else bottleneck
+        d3 = self.dec3(d, skips[2])
+        d2 = self.dec2(d3, skips[1])
+        d1 = self.dec1(d2, skips[0])
         up_full = functional.interpolate(d1, size=(height, width), mode="bilinear", align_corners=False)
         full_feat = self.full_refine(torch.cat((up_full, fire_feats), dim=1))
         logits = self.logit_head(full_feat)
@@ -426,6 +498,31 @@ def soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     inter = (probs * targets).sum(dim=(0, 2, 3))
     denom = probs.sum(dim=(0, 2, 3)) + targets.sum(dim=(0, 2, 3))
     return (1.0 - (2.0 * inter + 1e-4) / (denom + 1e-4)).mean()
+
+
+def wsts_bce_tsdf_loss(
+    logits: torch.Tensor,
+    targets: torch.Tensor,
+    *,
+    pos_weight: float = 10.0,
+    tsdf_pred: torch.Tensor | None = None,
+    tsdf_target: torch.Tensor | None = None,
+    tsdf_weight: float = 0.05,
+    dice_weight: float = 0.0,
+) -> torch.Tensor:
+    """Proper FP32-safe BCE(pos_weight) + optional auxiliary TSDF / Soft-Dice loss."""
+    with torch.amp.autocast(logits.device.type, enabled=False):
+        lg_f = logits.float()
+        tgt_f = targets.float()
+        pw_t = torch.tensor([float(pos_weight)], device=lg_f.device, dtype=torch.float32)
+        total = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, pos_weight=pw_t)
+        if dice_weight > 0.0:
+            total = total + float(dice_weight) * soft_dice_loss(lg_f, tgt_f)
+        if tsdf_pred is not None and tsdf_target is not None and tsdf_weight > 0.0:
+            total = total + float(tsdf_weight) * functional.smooth_l1_loss(
+                tsdf_pred.float(), tsdf_target.float()
+            )
+    return total
 
 
 def wsts_focal_dice_tsdf_loss(
@@ -536,5 +633,6 @@ __all__ = [
     "WSTSUTAEARSpec",
     "calibrate_temperature_and_area_threshold",
     "soft_dice_loss",
+    "wsts_bce_tsdf_loss",
     "wsts_focal_dice_tsdf_loss",
 ]

@@ -73,6 +73,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weight-decay", type=float, default=3e-2)
     parser.add_argument("--eval-tta", type=int, default=4)
     parser.add_argument("--dry-run-max-cases", type=int, default=None)
+    parser.add_argument("--skip-firegraph", action="store_true")
     parser.add_argument("--force-retrain", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -82,12 +83,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     args.out_root.mkdir(parents=True, exist_ok=True)
     log_path = args.out_root / "track1_suite.log"
-    runs: tuple[tuple[str, str], ...] = (
+    runs_list: list[tuple[str, str]] = [
         ("rh_nbnet", "none"),
         ("rh_nbnet", "constant"),
         ("rh_nbnet", "shuffled"),
-        ("firegraph", "none"),
-    )
+    ]
+    if not args.skip_firegraph:
+        runs_list.append(("firegraph", "none"))
+    runs: tuple[tuple[str, str], ...] = tuple(runs_list)
 
     pyrostack_ready = args.pyrostack_dir.is_dir() and (
         (args.pyrostack_dir / ".DONE").is_file() or any(args.pyrostack_dir.rglob("farea.tif"))

@@ -26,11 +26,19 @@ from scripts.train_track2_wsts_utae_ar import (
     export_val_logits_npz,
     stage_fold_to_fp16_mmap,
 )
+from wildfire_front.ml.d4_vector_aug import (
+    WSTS_VECTOR_CHANNEL_PAIRS,
+    _d4_vector_matrix_xy,
+    transform_sincos_channels_d4,
+)
 from wildfire_front.ml.evaluation_mode import preserve_training_mode
+from wildfire_front.ml.physics_attention import DirectionalAttentionBias
+from wildfire_front.ml.physics_controls import sincos_pairs_to_xy_vector
 from wildfire_front.ml.wsts_utae_ar_physics import (
     PhysicsGatedUTAEAR,
     WSTSUTAEARSpec,
     calibrate_temperature_and_area_threshold,
+    wsts_bce_tsdf_loss,
     wsts_focal_dice_tsdf_loss,
 )
 
@@ -50,11 +58,13 @@ def test_wsts_23_to_43_expansion_and_forward_backward() -> None:
     assert np.allclose(expanded[:, 7], 1.0, atol=1e-5)
     assert np.allclose(expanded[:, 40], 0.0, atol=1e-5)
 
-    for backbone in ("resnet18", "convnext_tiny"):
+    for backbone in ("resnet18", "convnext_tiny", "resnet34"):
         model = PhysicsGatedUTAEAR(
             WSTSUTAEARSpec(backbone_name=backbone, pretrained=False, control_mode="none")
         )
-        assert model.physics_stage == (1 if backbone == "resnet18" else 0)
+        assert model.physics_stage == (1 if backbone.startswith("resnet") else 0)
+        assert len(model.stage_indices) == (5 if backbone.startswith("resnet") else 4)
+        assert (model.dec4 is not None) == backbone.startswith("resnet")
         xb = torch.from_numpy(expanded).unsqueeze(0)
         yb = torch.zeros(1, 1, 64, 64)
         yb[:, :, 20:28, 20:28] = 1.0
@@ -151,8 +161,8 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
     means, stds, pos_w = compute_fold_stats_and_pos_weight(
         tmp_path / "ro_input", [2018], cache_dir=cache_root
     )
-    assert (cache_root / ".wsts_fold_stats_2018.json").is_file()
-    assert not (tmp_path / "ro_input" / ".wsts_fold_stats_2018.json").exists()
+    assert (cache_root / ".wsts_fold_stats_v2_2018.json").is_file()
+    assert not (tmp_path / "ro_input" / ".wsts_fold_stats_v2_2018.json").exists()
     assert means.shape == (23,) and stds.shape == (23,) and pos_w >= 1.0
 
     ds_h5 = WSTSHDF5Dataset(
@@ -299,6 +309,7 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
     )[0].numpy()
     assert cpu_exp.shape == torch_exp.shape == (5, 43, 32, 32)
     assert np.allclose(cpu_exp, torch_exp, atol=1e-5, rtol=1e-5)
+    assert np.all(cpu_exp[:, 38][raw[:, 22] <= 0.0] == 0.0)
 
     y2020 = tmp_path / "h5" / "2020"
     y2020.mkdir(parents=True)
@@ -393,7 +404,90 @@ def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
         stds=stds,
     )
     assert np.isfinite(float(ens_rep["micro_average_precision"]))
+    assert ens_rep["ensemble_blend_mode"] in {"prob_mean", "logit_mean"}
+    assert np.isfinite(float(ens_rep["prob_mean_ap"])) and np.isfinite(float(ens_rep["logit_mean_ap"]))
     ds_mm.close()
+
+
+def test_ch22_positive_only_stats_bce_tsdf_loss_and_clamp(tmp_path: Path) -> None:
+    y2018 = tmp_path / "sparse_af" / "2018"
+    y2018.mkdir(parents=True)
+    raw = np.zeros((4, 23, 32, 32), dtype=np.float32)
+    raw[:, 0] = 50.0  # normal outlier trigger check via clamp
+    raw[:, 16] = 3.0
+    raw[:, 22] = 0.0
+    # 99% background zero, 1% active hours around 15.0 (std ~1.0)
+    raw[:, 22, :3, :3] = np.array([[14.0, 15.0, 16.0]] * 3, dtype=np.float32)
+    with h5py.File(y2018 / "fire_sparse.hdf5", "w") as f:
+        f.create_dataset("data", data=raw)
+
+    means, stds, _ = compute_fold_stats_and_pos_weight(
+        tmp_path / "sparse_af", [2018], cache_dir=tmp_path / "cache"
+    )
+    assert 14.5 <= float(means[22]) <= 15.5
+    assert 0.5 <= float(stds[22]) <= 1.5
+
+    raw_spike = raw.copy()
+    raw_spike[:, 0, 10, 10] = 1e6  # outlier on continuous channel -> clamped to [-10, 10]
+    exp_cpu = expand_wsts_23_to_43(raw_spike, means, stds)
+    exp_gpu = expand_wsts_23_to_43_torch(
+        torch.from_numpy(raw_spike).unsqueeze(0),
+        torch.from_numpy(means),
+        torch.from_numpy(stds),
+    )[0].numpy()
+    assert np.allclose(exp_cpu, exp_gpu, atol=1e-5, rtol=1e-5)
+    assert float(np.max(np.abs(exp_cpu[:, :16]))) <= 10.0 + 1e-6
+    assert np.all(exp_cpu[:, 38][raw_spike[:, 22] <= 0.0] == 0.0)
+    assert float(np.max(np.abs(exp_cpu[:, 38]))) <= 10.0 + 1e-6
+
+    logits = torch.randn(2, 1, 16, 16, requires_grad=True)
+    tsdf_p = torch.randn(2, 1, 16, 16, requires_grad=True)
+    tgt = (torch.rand(2, 1, 16, 16) > 0.9).float()
+    tsdf_t = torch.zeros(2, 1, 16, 16)
+    loss = wsts_bce_tsdf_loss(logits, tgt, pos_weight=10.0, tsdf_pred=tsdf_p, tsdf_target=tsdf_t)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert logits.grad is not None and torch.isfinite(logits.grad).all()
+    assert tsdf_p.grad is not None and torch.isfinite(tsdf_p.grad).all()
+
+
+def test_advect_fire_d4_equivariance_and_dir_bias_grad() -> None:
+    fire = torch.zeros(1, 1, 32, 32, dtype=torch.float32)
+    fire[0, 0, 11:17, 10:15] = 1.0
+    fire[0, 0, 13:16, 15:19] = 1.0
+
+    # Build WSTS [1, 1, 43, 32, 32] frame carrying directional (sin, cos) pairs
+    obs = torch.zeros(1, 1, 43, 32, 32, dtype=torch.float32)
+    obs[:, 0, 39:40] = fire
+    theta = torch.full((32, 32), 0.7)
+    obs[0, 0, 7] = torch.sin(theta)
+    obs[0, 0, 40] = torch.cos(theta)
+    obs[0, 0, 13] = torch.sin(theta * 0.5)
+    obs[0, 0, 41] = torch.cos(theta * 0.5)
+    obs[0, 0, 35] = torch.sin(theta)
+    obs[0, 0, 42] = torch.cos(theta)
+
+    w0 = -sincos_pairs_to_xy_vector(obs[:, 0], 7, 40) * 2.2
+    adv1_0, adv2_0 = PhysicsGatedUTAEAR._advect_fire(fire, w0)
+    for op_idx in range(8):
+        obs_t = transform_sincos_channels_d4(obs, WSTS_VECTOR_CHANNEL_PAIRS, op_idx)
+        fire_t = obs_t[:, 0, 39:40]
+        w_t = -sincos_pairs_to_xy_vector(obs_t[:, 0], 7, 40) * 2.2
+        r_mat = _d4_vector_matrix_xy(op_idx, dtype=w0.dtype, device=w0.device)
+        w_rot = torch.einsum("cd,bdhw->bchw", r_mat, transform_sincos_channels_d4(w0, (), op_idx))
+        assert torch.allclose(w_t, w_rot, atol=1e-5)
+        adv1_t, adv2_t = PhysicsGatedUTAEAR._advect_fire(fire_t, w_t)
+        assert torch.allclose(adv1_t, transform_sincos_channels_d4(adv1_0, (), op_idx), atol=1e-5)
+        assert torch.allclose(adv2_t, transform_sincos_channels_d4(adv2_0, (), op_idx), atol=1e-5)
+
+    attn = DirectionalAttentionBias(channels=16, radius=2, num_heads=4)
+    assert torch.allclose(attn.dir_scale.detach(), torch.full((1, 4, 1, 1), 0.5))
+    x_feat = torch.randn(2, 16, 8, 8, requires_grad=True)
+    d_vec = torch.randn(2, 2, 8, 8)
+    out = attn(x_feat, d_vec)
+    assert torch.allclose(out, x_feat, atol=1e-6)  # exact identity at step 0 via zero-init out_proj
+    (out * torch.randn_like(out)).sum().backward()
+    assert attn.out_proj.weight.grad is not None and float(attn.out_proj.weight.grad.abs().sum()) > 0.0
 
 
 def test_resolve_amp_convnext_fp32_on_turing_and_bf16_on_ampere(monkeypatch: pytest.MonkeyPatch) -> None:

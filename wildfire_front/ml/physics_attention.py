@@ -163,8 +163,8 @@ class DirectionalAttentionBias(nn.Module):
         self.out_proj = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
         nn.init.zeros_(self.out_proj.weight)
 
-        # Learnable head-wise physics bias strength, zero-init at step 0 for safe warmup
-        self.dir_scale = nn.Parameter(torch.zeros(1, num_heads, 1, 1))
+        # Learnable head-wise physics bias strength, non-zero init so directional gradients flow to out_proj from step 0
+        self.dir_scale = nn.Parameter(torch.full((1, num_heads, 1, 1), 0.5))
 
         offs = torch.arange(-radius, radius + 1, dtype=torch.float32)
         dy, dx = torch.meshgrid(offs, offs, indexing="ij")

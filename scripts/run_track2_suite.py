@@ -166,14 +166,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Live-streaming Track 2 Fold-0 + Ensemble + Track 3 suite")
     parser.add_argument("--hdf5-root", type=Path, default=None)
     parser.add_argument("--out-root", type=Path, default=_default_out_root())
+    parser.add_argument(
+        "--backbones",
+        nargs="+",
+        default=["resnet18", "convnext_tiny", "resnet34"],
+        help="Backbones to train with ctrl=none; first backbone also runs constant/shuffled controls.",
+    )
     parser.add_argument("--epochs", type=int, default=15)
-    parser.add_argument("--control-epochs", type=int, default=10)
+    parser.add_argument("--control-epochs", type=int, default=0)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=2e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1)
+    parser.add_argument("--loss-mode", choices=("bce_tsdf", "focal_dice_tsdf"), default="bce_tsdf")
+    parser.add_argument("--bce-pos-weight", type=float, default=10.0)
+    parser.add_argument("--attention-heads", type=int, default=16)
+    parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--tta-views", type=int, default=4)
     parser.add_argument("--eval-every", type=int, default=3)
+    parser.add_argument("--eval-start", type=int, default=10)
     parser.add_argument("--num-gpus", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--max-cache-bytes", type=int, default=1_800_000_000)
@@ -206,12 +217,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     log_path = args.out_root / "track2_suite.log"
-    configs: tuple[tuple[str, str], ...] = (
-        ("resnet18", "none"),
-        ("resnet18", "constant"),
-        ("resnet18", "shuffled"),
-        ("convnext_tiny", "none"),
-    )
+    backbones = [str(b).strip() for b in args.backbones if str(b).strip()]
+    if not backbones:
+        raise ValueError("--backbones must contain at least one backbone name")
+    primary_bb = backbones[0]
+    configs_list: list[tuple[str, str]] = [(bb, "none") for bb in backbones]
+    configs_list.extend([(primary_bb, "constant"), (primary_bb, "shuffled")])
+    configs: tuple[tuple[str, str], ...] = tuple(configs_list)
 
     log_lock = threading.Lock()
     per_gpu_cache = min(int(args.max_cache_bytes), 1_600_000_000) if effective_gpus >= 2 else int(args.max_cache_bytes)
@@ -224,8 +236,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         prefix = f"[GPU{gpu_id}] " if gpu_id is not None else ""
         extra_env = {"CUDA_VISIBLE_DEVICES": str(gpu_id)} if gpu_id is not None else None
         out_map: dict[tuple[str, str], tuple[dict[str, Any], Path | None]] = {}
+        ctrl_ep = args.epochs if int(args.control_epochs) <= 0 else min(args.epochs, int(args.control_epochs))
         for backbone, ctrl in queue_items:
-            tgt_epochs = int(args.epochs if ctrl == "none" else min(args.epochs, args.control_epochs))
+            tgt_epochs = int(args.epochs if ctrl == "none" else ctrl_ep)
             out_dir = args.out_root / f"fold0_{backbone}_{ctrl}"
             rep_file = out_dir / f"REPORT_fold0_{backbone}_{ctrl}.json"
             val_npz = args.out_root / f"val_logits_fold0_{backbone}.npz"
@@ -262,10 +275,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(args.weight_decay),
                 "--warmup-epochs",
                 str(args.warmup_epochs),
+                "--loss-mode",
+                str(args.loss_mode),
+                "--bce-pos-weight",
+                str(args.bce_pos_weight),
+                "--attention-heads",
+                str(args.attention_heads),
+                "--encoder-lr-mult",
+                str(args.encoder_lr_mult),
                 "--tta-views",
                 str(args.tta_views),
                 "--eval-every",
                 str(args.eval_every),
+                "--eval-start",
+                str(args.eval_start),
                 "--num-workers",
                 str(args.num_workers),
                 "--max-cache-bytes",
@@ -310,10 +333,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     with log_path.open("a", encoding="utf-8") as log_f:
         merged: dict[tuple[str, str], tuple[dict[str, Any], Path | None]] = {}
         if effective_gpus >= 2:
-            q0 = [("resnet18", "none"), ("resnet18", "constant")]
-            q1 = [("convnext_tiny", "none"), ("resnet18", "shuffled")]
+            if len(backbones) >= 2:
+                q0 = [(primary_bb, "none"), (primary_bb, "constant"), (primary_bb, "shuffled")]
+                q1 = [(bb, "none") for bb in backbones[1:]]
+            else:
+                q0 = [(primary_bb, "none")]
+                q1 = [(primary_bb, "constant"), (primary_bb, "shuffled")]
             _emit_line(
-                f"Dispatching Track 2 suite across 2 GPUs in parallel (workers={args.num_workers}, mmap={mmap_dir})\n",
+                f"Dispatching Track 2 suite across 2 GPUs in parallel (workers={args.num_workers}, mmap={mmap_dir}, q0={q0}, q1={q1})\n",
                 log_f,
                 log_lock,
             )
@@ -343,24 +370,30 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"{backbone:14s} ctrl={ctrl:8s} | best_val_ap={ap:.6f} | src={rep['best_source']:3s} | "
                 f"f1@tau*={cal['val_f1']:.4f} | ratio={cal['area_ratio']:.2f} | clears_gate={rep['clears_freeze_gate']}\n"
             )
-        if ("resnet18", "none") in ap_by_key:
-            r_none = ap_by_key[("resnet18", "none")]
-            if ("resnet18", "constant") in ap_by_key:
-                summary_lines.append(f"control_delta(none - constant)={r_none - ap_by_key[('resnet18', 'constant')]:+.6f}\n")
-            if ("resnet18", "shuffled") in ap_by_key:
-                summary_lines.append(f"control_delta(none - shuffled)={r_none - ap_by_key[('resnet18', 'shuffled')]:+.6f}\n")
+        if (primary_bb, "none") in ap_by_key:
+            r_none = ap_by_key[(primary_bb, "none")]
+            if (primary_bb, "constant") in ap_by_key:
+                summary_lines.append(f"control_delta(none - constant)={r_none - ap_by_key[(primary_bb, 'constant')]:+.6f}\n")
+            if (primary_bb, "shuffled") in ap_by_key:
+                summary_lines.append(f"control_delta(none - shuffled)={r_none - ap_by_key[(primary_bb, 'shuffled')]:+.6f}\n")
 
-        # Full-resolution Fold-0 VAL Deep Ensemble evaluation (resnet18 + convnext_tiny)
-        res_w = args.out_root / "fold0_resnet18_none" / "best_fold0_resnet18_none_weights.pt"
-        cnv_w = args.out_root / "fold0_convnext_tiny_none" / "best_fold0_convnext_tiny_none_weights.pt"
-        if res_w.is_file() and cnv_w.is_file():
-            dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
-            rep_res = merged[("resnet18", "none")][0]
-            rep_cnv = merged[("convnext_tiny", "none")][0]
-            m_res = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False)).to(dev)
-            m_res.load_state_dict(torch.load(res_w, map_location=dev, weights_only=True))
-            m_cnv = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="convnext_tiny", pretrained=False)).to(dev)
-            m_cnv.load_state_dict(torch.load(cnv_w, map_location=dev, weights_only=True))
+        # Full-resolution Fold-0 VAL Deep Ensemble evaluation across all trained ctrl=none backbones
+        dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        ens_models: list[tuple[torch.nn.Module, float]] = []
+        ens_members: list[str] = []
+        for bb in backbones:
+            w_path = args.out_root / f"fold0_{bb}_none" / f"best_fold0_{bb}_none_weights.pt"
+            if w_path.is_file() and (bb, "none") in merged:
+                rep_bb = merged[(bb, "none")][0]
+                n_heads = int(rep_bb.get("attention_heads", args.attention_heads))
+                m_bb = PhysicsGatedUTAEAR(
+                    WSTSUTAEARSpec(backbone_name=bb, pretrained=False, attention_heads=n_heads)
+                ).to(dev)
+                m_bb.load_state_dict(torch.load(w_path, map_location=dev, weights_only=True))
+                ens_models.append((m_bb, float(rep_bb.get("best_val_temperature", 1.0))))
+                ens_members.append(bb)
+
+        if len(ens_models) >= 2:
             if args.synthetic_smoke:
                 _, val_ds_ens = _build_synthetic_datasets(42)
                 ens_means, ens_stds, exp_y = None, None, None
@@ -390,10 +423,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 num_workers=0,
             )
             ens_rep = evaluate_ensemble_tiled128(
-                [
-                    (m_res, float(rep_res.get("best_val_temperature", 1.0))),
-                    (m_cnv, float(rep_cnv.get("best_val_temperature", 1.0))),
-                ],
+                ens_models,
                 val_loader_ens,
                 dev,
                 expected_year=exp_y,
@@ -408,9 +438,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             ens_cal = ens_rep["area_calibrated"]
             ens_payload = {
                 "schema": "wfd_track2_fold0_ensemble_v1",
-                "members": ["resnet18", "convnext_tiny"],
+                "members": ens_members,
                 "tta_views": int(args.tta_views),
                 "ensemble_val_ap": ens_ap,
+                "prob_mean_ap": float(ens_rep["prob_mean_ap"]),
+                "logit_mean_ap": float(ens_rep["logit_mean_ap"]),
+                "ensemble_blend_mode": str(ens_rep["ensemble_blend_mode"]),
                 "parent_fold0_ap": FOLD0_PARENT_AP,
                 "freeze_gate_ap": FOLD0_FREEZE_GATE_AP,
                 "sota_12fold_target_ap": SOTA_12FOLD_TARGET_AP,
@@ -423,8 +456,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.dumps(ens_payload, indent=2, default=str) + "\n", encoding="utf-8"
             )
             summary_lines.append(
-                f"ensemble_fold0_val | ap={ens_ap:.6f} | parent={FOLD0_PARENT_AP:.6f} | "
-                f"freeze_gate={FOLD0_FREEZE_GATE_AP:.6f} | sota_target={SOTA_12FOLD_TARGET_AP:.6f} | "
+                f"ensemble_fold0_val | members={','.join(ens_members)} | blend={ens_rep['ensemble_blend_mode']} | ap={ens_ap:.6f} | "
+                f"prob_ap={float(ens_rep['prob_mean_ap']):.6f} | logit_ap={float(ens_rep['logit_mean_ap']):.6f} | "
+                f"parent={FOLD0_PARENT_AP:.6f} | freeze_gate={FOLD0_FREEZE_GATE_AP:.6f} | sota_target={SOTA_12FOLD_TARGET_AP:.6f} | "
                 f"f1@tau*={ens_cal['val_f1']:.4f} | ratio={ens_cal['area_ratio']:.2f}\n"
             )
 
