@@ -192,6 +192,8 @@ class PhysicsGatedUTAEAR(nn.Module):
         if len(enc_channels) < 4:
             raise ValueError(f"Expected >=4 feature stages from {spec.backbone_name}, got {enc_channels}")
         self.stage_indices = (0, 1, 2, 3)
+        reductions = list(encoder_mod.feature_info.reduction())
+        self.physics_stage = 1 if (len(reductions) > 1 and int(reductions[0]) < 4) else 0
 
         s0, s1, s2, s3 = (enc_channels[i] for i in self.stage_indices)
         d_b = min(s3, 256)
@@ -206,15 +208,16 @@ class PhysicsGatedUTAEAR(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-        # Physics directional conditioning at skip stage s1/s0
+        # Physics directional conditioning aligned to stride-4 (32x32 on 128px tiles, +-3 km)
+        phys_ch = s1 if self.physics_stage == 1 else s0
         self.dual_gate: FireConditionedDualStreamGate | None
         self.wcab: DirectionalAttentionBias | None
         self.scab: DirectionalAttentionBias | None
         if spec.use_physics_attention:
-            self.dual_gate = FireConditionedDualStreamGate(s0)
-            n_h = 4 if s0 % 4 == 0 else _group_count(s0, 4)
-            self.wcab = DirectionalAttentionBias(s0, radius=2, num_heads=n_h)
-            self.scab = DirectionalAttentionBias(s0, radius=2, num_heads=n_h)
+            self.dual_gate = FireConditionedDualStreamGate(phys_ch)
+            n_h = 4 if phys_ch % 4 == 0 else _group_count(phys_ch, 4)
+            self.wcab = DirectionalAttentionBias(phys_ch, radius=2, num_heads=n_h)
+            self.scab = DirectionalAttentionBias(phys_ch, radius=2, num_heads=n_h)
         else:
             self.dual_gate = None
             self.wcab = None
@@ -222,7 +225,7 @@ class PhysicsGatedUTAEAR(nn.Module):
 
         self.dec3 = _DecoderStage(d_b, s2, max(64, d_b // 2), use_shearlet=spec.use_shearlet)
         c_dec3 = max(64, d_b // 2)
-        self.dec2 = _DecoderStage(c_dec3, s1, max(48, c_dec3 // 2), use_shearlet=spec.use_shearlet)
+        self.dec2 = _DecoderStage(c_dec3, s1, max(48, c_dec3 // 2), use_shearlet=False)
         c_dec2 = max(48, c_dec3 // 2)
         self.dec1 = _DecoderStage(c_dec2, s0, spec.decoder_base_channels, use_shearlet=False)
         self.full_refine = nn.Sequential(
@@ -328,9 +331,10 @@ class PhysicsGatedUTAEAR(nn.Module):
         s1 = self._temporal_pool_skip(feats[1], attn)
         s0 = self._temporal_pool_skip(feats[0], attn)
 
+        phys_feat = s1 if self.physics_stage == 1 else s0
         if self.spec.use_physics_attention and self.dual_gate is not None:
             assert self.wcab is not None and self.scab is not None
-            hs0, ws0 = s0.shape[-2:]
+            hp, wp = phys_feat.shape[-2:]
             w_obs = sincos_pairs_to_xy_vector(last_frame, WSTS_WIND_SINE_CH, WSTS_WIND_COSINE_CH)
             w_fc = sincos_pairs_to_xy_vector(
                 last_frame, WSTS_FORECAST_WIND_SINE_CH, WSTS_FORECAST_WIND_COSINE_CH
@@ -341,13 +345,17 @@ class PhysicsGatedUTAEAR(nn.Module):
             wind_vec = apply_physics_control(wind_vec, self.spec.control_mode, seed=control_seed)
             slope_vec = apply_physics_control(slope_vec, self.spec.control_mode, seed=control_seed + 19)
 
-            wind_ds = functional.interpolate(wind_vec, size=(hs0, ws0), mode="bilinear", align_corners=False)
-            slope_ds = functional.interpolate(slope_vec, size=(hs0, ws0), mode="bilinear", align_corners=False)
-            fire_ds = functional.adaptive_max_pool2d(fire_cur, (hs0, ws0))
+            wind_ds = functional.interpolate(wind_vec, size=(hp, wp), mode="bilinear", align_corners=False)
+            slope_ds = functional.interpolate(slope_vec, size=(hp, wp), mode="bilinear", align_corners=False)
+            fire_ds = functional.adaptive_max_pool2d(fire_cur, (hp, wp))
 
-            s0 = self.dual_gate(s0, fire_ds)
-            s0 = self.wcab(s0, wind_ds)
-            s0 = self.scab(s0, slope_ds)
+            phys_feat = self.dual_gate(phys_feat, fire_ds)
+            phys_feat = self.wcab(phys_feat, wind_ds)
+            phys_feat = self.scab(phys_feat, slope_ds)
+        if self.physics_stage == 1:
+            s1 = phys_feat
+        else:
+            s0 = phys_feat
 
         d3 = self.dec3(bottleneck, s2)
         d2 = self.dec2(d3, s1)

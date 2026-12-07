@@ -159,6 +159,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--tta-views", type=int, default=4)
+    parser.add_argument("--eval-every", type=int, default=2)
     parser.add_argument("--num-gpus", type=int, default=0)
     parser.add_argument("--num-workers", type=int, default=-1)
     parser.add_argument("--max-cache-bytes", type=int, default=1_800_000_000)
@@ -241,6 +242,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(args.lr),
                 "--tta-views",
                 str(args.tta_views),
+                "--eval-every",
+                str(args.eval_every),
                 "--num-workers",
                 str(args.num_workers),
                 "--max-cache-bytes",

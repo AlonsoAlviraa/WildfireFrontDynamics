@@ -50,6 +50,7 @@ def test_wsts_23_to_43_expansion_and_forward_backward() -> None:
         model = PhysicsGatedUTAEAR(
             WSTSUTAEARSpec(backbone_name=backbone, pretrained=False, control_mode="none")
         )
+        assert model.physics_stage == (1 if backbone == "resnet18" else 0)
         xb = torch.from_numpy(expanded).unsqueeze(0)
         yb = torch.zeros(1, 1, 64, 64)
         yb[:, :, 20:28, 20:28] = 1.0
@@ -204,6 +205,24 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
         tile_batch_size=2,
     )
     assert np.isfinite(float(rep["micro_average_precision"]))
+    out_npz2 = tmp_path / "combined_export.npz"
+    rep2 = evaluate_tiled128(
+        model,
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        tile_size=64,
+        tta_views=2,
+        tile_batch_size=2,
+        export_npz_path=out_npz2,
+    )
+    assert np.isfinite(float(rep2["micro_average_precision"]))
+    with np.load(out_npz2, allow_pickle=False) as loaded2:
+        assert loaded2["features"].shape == (2, 12, 64, 64)
+        assert loaded2["logits"].shape == (2, 64, 64)
+        assert loaded2["targets"].shape == (2, 64, 64)
+        assert np.all(np.isfinite(loaded2["logits"]))
+
     out_npz = tmp_path / "odd_export.npz"
     export_val_logits_npz(
         model,

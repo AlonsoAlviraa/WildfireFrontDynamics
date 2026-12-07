@@ -515,21 +515,30 @@ def evaluate_tiled128(
     expected_year: int | None,
     tile_size: int = 128,
     tta_views: int = 1,
-    tile_batch_size: int = 16,
+    tile_batch_size: int = 32,
     fit_calibration: bool = True,
     fixed_temperature: float = 1.0,
     fixed_threshold: float = 0.5,
     max_cal_pixels: int = 2_000_000,
+    export_npz_path: Path | None = None,
+    export_size: int = 64,
 ) -> dict[str, Any]:
     """Evaluate pooled valid-pixel AP across exact non-overlapping 128px tiles (zero TEST calibration leak)."""
     acc = EventAPAccumulator()
     cal_logits: list[np.ndarray] = []
     cal_targets: list[np.ndarray] = []
     cal_kept = 0
-    per_sample_budget = max(512, max_cal_pixels // max(1, len(loader)))
+    n_total = len(loader)
+    per_sample_budget = max(512, max_cal_pixels // max(1, n_total))
 
     tp_tot, fp_tot, fn_tot, pos_tot, pred_tot = 0.0, 0.0, 0.0, 0.0, 0.0
     temp_safe = max(1e-3, float(fixed_temperature))
+    feat_idx = [39, 38, 7, 40, 13, 41, 35, 42, 0, 1, 2, 12]
+    feats_out: list[np.ndarray] = []
+    logits_out: list[np.ndarray] = []
+    targets_out: list[np.ndarray] = []
+    events_out: list[str] = []
+    t_ev0 = time.perf_counter()
 
     with torch.no_grad():
         for idx, batch in enumerate(loader):
@@ -548,10 +557,17 @@ def evaluate_tiled128(
                 tile_batch_size=tile_batch_size,
                 ctrl_seed=1337 + idx,
             )
+            full_logits: torch.Tensor | None = None
+            _, _, _, height, width = inputs.shape
+            if export_npz_path is not None:
+                full_logits = torch.zeros((1, 1, height, width), dtype=torch.float32)
+
             for top, left, vh, vw, tile_logits_2d in tile_preds:
+                if full_logits is not None:
+                    full_logits[0, 0, top : top + vh, left : left + vw] = torch.from_numpy(tile_logits_2d)
                 tile_logits = tile_logits_2d.ravel()
                 probs = 1.0 / (1.0 + np.exp(-np.clip(tile_logits, -40.0, 40.0)))
-                t_np = labels[0, top : top + vh, left : left + vw].numpy().astype(np.float32).ravel()
+                t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
                 acc.add(event_id, probs, t_np)
 
                 if fit_calibration:
@@ -565,7 +581,7 @@ def evaluate_tiled128(
                 else:
                     p_frozen = 1.0 / (1.0 + np.exp(-np.clip(tile_logits / temp_safe, -40.0, 40.0)))
                     pred_m = p_frozen >= float(fixed_threshold)
-                    tgt_m = t_np > 0.5
+                    tgt_m = t_np > 0
                     inter = float(np.logical_and(pred_m, tgt_m).sum())
                     pred_area = float(pred_m.sum())
                     tgt_area = float(tgt_m.sum())
@@ -574,6 +590,38 @@ def evaluate_tiled128(
                     pos_tot += tgt_area
                     fp_tot += pred_area - inter
                     fn_tot += tgt_area - inter
+
+            if full_logits is not None:
+                feat_last = inputs[:, -1, feat_idx].float()
+                labels_4d = labels.float().unsqueeze(1)
+                if height < export_size or width < export_size:
+                    pad_h, pad_w = max(0, export_size - height), max(0, export_size - width)
+                    feat_last = functional.pad(feat_last, (0, pad_w, 0, pad_h))
+                    full_logits = functional.pad(full_logits, (0, pad_w, 0, pad_h))
+                    labels_4d = functional.pad(labels_4d, (0, pad_w, 0, pad_h))
+                f_ds = functional.adaptive_avg_pool2d(feat_last, (export_size, export_size))[0].numpy()
+                l_ds = functional.adaptive_avg_pool2d(full_logits, (export_size, export_size))[0, 0].numpy()
+                t_ds = functional.adaptive_max_pool2d(labels_4d, (export_size, export_size))[0, 0].numpy() > 0.5
+                feats_out.append(f_ds.astype(np.float32))
+                logits_out.append(l_ds.astype(np.float32))
+                targets_out.append(t_ds.astype(np.uint8))
+                events_out.append(event_id)
+
+            if n_total >= 500 and (idx + 1) % 1000 == 0:
+                print(
+                    f"[Track2 Eval] {idx + 1}/{n_total} elapsed={time.perf_counter() - t_ev0:.1f}s",
+                    flush=True,
+                )
+
+    if export_npz_path is not None and events_out:
+        export_npz_path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            export_npz_path,
+            features=np.stack(feats_out, axis=0),
+            logits=np.stack(logits_out, axis=0),
+            targets=np.stack(targets_out, axis=0),
+            event_ids=np.asarray(events_out),
+        )
 
     ap_report = acc.finish()
     cal: dict[str, Any]
@@ -759,6 +807,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--pretrain-epochs", type=int, default=3)
+    parser.add_argument("--eval-every", type=int, default=2)
     parser.add_argument("--num-workers", type=int, default=-1)
     parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
     parser.add_argument("--export-val-npz", type=Path, default=None)
@@ -851,11 +900,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         pin_memory=pin_mem,
         num_workers=num_w,
     )
+    val_num_w = 1 if (os.name != "nt" and not args.synthetic_smoke and num_w > 0) else 0
     val_loader = DataLoader(
         val_ds,
         batch_size=1,
         sampler=SequentialSampler(cast(Any, val_ds)),
-        num_workers=0,
+        num_workers=val_num_w,
+        persistent_workers=(val_num_w > 0),
         pin_memory=pin_mem,
     )
 
@@ -1006,96 +1057,116 @@ def main(argv: Sequence[str] | None = None) -> int:
         t_train_end = time.perf_counter()
         train_sec = t_train_end - t0
 
-        eval_tta = args.tta_views if (epoch == 1 or epoch % 3 == 0 or epoch >= args.epochs - 1) else 1
-        raw_rep = evaluate_tiled128(
-            model,
-            val_loader,
-            device,
-            expected_year=expected_val_year,
-            tta_views=eval_tta,
-            fit_calibration=True,
-        )
-        assert model.training is True, "preserve_training_mode must restore model.train()"
-        raw_ap = float(raw_rep["micro_average_precision"])
-        cand_rep = raw_rep
-        cand_ap = raw_ap
-        cand_source = "raw"
+        eval_every = max(1, int(args.eval_every))
+        do_ema = (epoch >= args.epochs - 1) or (args.epochs >= 6 and epoch == (args.epochs // 2))
+        do_eval = (epoch == 1 or epoch % eval_every == 0 or do_ema or epoch >= args.epochs - 1)
 
-        # Also evaluate EMA shadow weights cleanly on final epochs / periodic checkpoints
-        if epoch >= max(1, args.epochs - 2) or epoch % 3 == 0:
-            saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-            try:
-                model.load_state_dict(ema.shadow)
-                ema_rep = evaluate_tiled128(
-                    model,
-                    val_loader,
-                    device,
-                    expected_year=expected_val_year,
-                    tta_views=args.tta_views,
-                    fit_calibration=True,
-                )
-                ema_ap = float(ema_rep["micro_average_precision"])
-                if ema_ap > cand_ap:
-                    cand_ap = ema_ap
-                    cand_rep = ema_rep
-                    cand_source = "ema"
-            finally:
-                model.load_state_dict(saved_state)
-            assert model.training is True
+        if do_eval:
+            raw_rep = evaluate_tiled128(
+                model,
+                val_loader,
+                device,
+                expected_year=expected_val_year,
+                tta_views=1,
+                tile_batch_size=32,
+                fit_calibration=True,
+            )
+            assert model.training is True, "preserve_training_mode must restore model.train()"
+            raw_ap = float(raw_rep["micro_average_precision"])
+            cand_rep = raw_rep
+            cand_ap = raw_ap
+            cand_source = "raw"
 
-        eval_sec = time.perf_counter() - t_train_end
-        row = {
-            "epoch": epoch,
-            "train_loss": mean_train_loss,
-            "val_ap": cand_ap,
-            "raw_val_ap": raw_ap,
-            "selected_source": cand_source,
-            "area_calibrated": cand_rep["area_calibrated"],
-            "train_sec": round(train_sec, 2),
-            "eval_sec": round(eval_sec, 2),
-            "elapsed_sec": round(time.perf_counter() - t0, 2),
-        }
-        history.append(row)
-        print(
-            f"[Track2 fold={args.fold_id} {args.backbone} ctrl={args.control_mode}] "
-            f"ep={epoch}/{args.epochs} src={cand_source} loss={row['train_loss']:.4f} val_ap={cand_ap:.5f} "
-            f"f1@tau*={cand_rep['area_calibrated']['val_f1']:.4f} ratio={cand_rep['area_calibrated']['area_ratio']:.2f} "
-            f"train_s={train_sec:.0f}s eval_s={eval_sec:.0f}s",
-            flush=True,
-        )
+            # Also evaluate EMA shadow weights cleanly on final / midpoint checkpoints
+            if do_ema:
+                saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                try:
+                    model.load_state_dict(ema.shadow)
+                    ema_rep = evaluate_tiled128(
+                        model,
+                        val_loader,
+                        device,
+                        expected_year=expected_val_year,
+                        tta_views=1,
+                        tile_batch_size=32,
+                        fit_calibration=True,
+                    )
+                    ema_ap = float(ema_rep["micro_average_precision"])
+                    if ema_ap > cand_ap:
+                        cand_ap = ema_ap
+                        cand_rep = ema_rep
+                        cand_source = "ema"
+                finally:
+                    model.load_state_dict(saved_state)
+                assert model.training is True
 
-        if cand_ap > best_ap:
-            best_ap = cand_ap
-            best_source = cand_source
-            best_val_temp = float(cand_rep["area_calibrated"]["temperature"])
-            best_val_thresh = float(cand_rep["area_calibrated"]["threshold"])
-            weights_path = args.out_dir / f"best_fold{args.fold_id}_{args.backbone}_{args.control_mode}_weights.pt"
-            ema_path = args.out_dir / f"best_fold{args.fold_id}_{args.backbone}_{args.control_mode}_ema.pt"
-            torch.save(ema.shadow if cand_source == "ema" else model.state_dict(), weights_path)
-            torch.save(ema.shadow, ema_path)
-            receipt = {
-                "schema": "wfd_track2_utae_ar_receipt_v1",
-                "fold_id": args.fold_id,
-                "mode": args.mode,
-                "backbone": args.backbone,
-                "pretrained_loaded": bool(model.pretrained_loaded),
-                "control_mode": args.control_mode,
-                "best_epoch": epoch,
-                "best_source": best_source,
-                "best_val_ap": best_ap,
-                "best_val_temperature": best_val_temp,
-                "best_val_threshold": best_val_thresh,
-                "parent_fold0_ap": FOLD0_PARENT_AP,
-                "freeze_gate_ap": FOLD0_FREEZE_GATE_AP,
-                "clears_freeze_gate": bool(best_ap > FOLD0_FREEZE_GATE_AP),
+            eval_sec = time.perf_counter() - t_train_end
+            row: dict[str, Any] = {
+                "epoch": epoch,
+                "train_loss": mean_train_loss,
+                "val_ap": cand_ap,
+                "raw_val_ap": raw_ap,
+                "selected_source": cand_source,
                 "area_calibrated": cand_rep["area_calibrated"],
-                "checkpoint_sha256": hashlib.sha256(weights_path.read_bytes()).hexdigest(),
-                "ema_sha256": hashlib.sha256(ema_path.read_bytes()).hexdigest(),
-                "test_evaluated": False,
-                "history": history,
+                "train_sec": round(train_sec, 2),
+                "eval_sec": round(eval_sec, 2),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
             }
-            (args.out_dir / f"REPORT_fold{args.fold_id}_{args.backbone}_{args.control_mode}.json").write_text(
-                json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8"
+            history.append(row)
+            print(
+                f"[Track2 fold={args.fold_id} {args.backbone} ctrl={args.control_mode}] "
+                f"ep={epoch}/{args.epochs} src={cand_source} loss={row['train_loss']:.4f} val_ap={cand_ap:.5f} "
+                f"f1@tau*={cand_rep['area_calibrated']['val_f1']:.4f} ratio={cand_rep['area_calibrated']['area_ratio']:.2f} "
+                f"train_s={train_sec:.0f}s eval_s={eval_sec:.0f}s",
+                flush=True,
+            )
+
+            if cand_ap > best_ap:
+                best_ap = cand_ap
+                best_source = cand_source
+                best_val_temp = float(cand_rep["area_calibrated"]["temperature"])
+                best_val_thresh = float(cand_rep["area_calibrated"]["threshold"])
+                weights_path = args.out_dir / f"best_fold{args.fold_id}_{args.backbone}_{args.control_mode}_weights.pt"
+                ema_path = args.out_dir / f"best_fold{args.fold_id}_{args.backbone}_{args.control_mode}_ema.pt"
+                torch.save(ema.shadow if cand_source == "ema" else model.state_dict(), weights_path)
+                torch.save(ema.shadow, ema_path)
+                receipt = {
+                    "schema": "wfd_track2_utae_ar_receipt_v1",
+                    "fold_id": args.fold_id,
+                    "mode": args.mode,
+                    "backbone": args.backbone,
+                    "pretrained_loaded": bool(model.pretrained_loaded),
+                    "control_mode": args.control_mode,
+                    "best_epoch": epoch,
+                    "best_source": best_source,
+                    "best_val_ap": best_ap,
+                    "best_val_temperature": best_val_temp,
+                    "best_val_threshold": best_val_thresh,
+                    "parent_fold0_ap": FOLD0_PARENT_AP,
+                    "freeze_gate_ap": FOLD0_FREEZE_GATE_AP,
+                    "clears_freeze_gate": bool(best_ap > FOLD0_FREEZE_GATE_AP),
+                    "area_calibrated": cand_rep["area_calibrated"],
+                    "checkpoint_sha256": hashlib.sha256(weights_path.read_bytes()).hexdigest(),
+                    "ema_sha256": hashlib.sha256(ema_path.read_bytes()).hexdigest(),
+                    "test_evaluated": False,
+                    "history": history,
+                }
+                (args.out_dir / f"REPORT_fold{args.fold_id}_{args.backbone}_{args.control_mode}.json").write_text(
+                    json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8"
+                )
+        else:
+            row = {
+                "epoch": epoch,
+                "train_loss": mean_train_loss,
+                "val_ap": None,
+                "train_sec": round(train_sec, 2),
+                "elapsed_sec": round(time.perf_counter() - t0, 2),
+            }
+            history.append(row)
+            print(
+                f"[Track2 fold={args.fold_id} {args.backbone} ctrl={args.control_mode}] "
+                f"ep={epoch}/{args.epochs} loss={mean_train_loss:.4f} train_s={train_sec:.0f}s (eval skipped)",
+                flush=True,
             )
 
         torch.save(
@@ -1114,17 +1185,47 @@ def main(argv: Sequence[str] | None = None) -> int:
             last_ckpt_path,
         )
 
+    rep_path = args.out_dir / f"REPORT_fold{args.fold_id}_{args.backbone}_{args.control_mode}.json"
     best_weights_path = args.out_dir / f"best_fold{args.fold_id}_{args.backbone}_{args.control_mode}_weights.pt"
-    if args.export_val_npz is not None and best_weights_path.is_file():
+    if best_weights_path.is_file() and (args.tta_views > 1 or args.export_val_npz is not None):
         model.load_state_dict(torch.load(best_weights_path, map_location=device, weights_only=True))
-        export_val_logits_npz(
+        tta_rep = evaluate_tiled128(
             model,
             val_loader,
             device,
             expected_year=expected_val_year,
-            out_npz=args.export_val_npz,
             tta_views=args.tta_views,
+            tile_batch_size=32,
+            fit_calibration=True,
+            export_npz_path=args.export_val_npz,
         )
+        tta_ap = float(tta_rep["micro_average_precision"])
+        print(
+            f"[Track2 Final TTA={args.tta_views} fold={args.fold_id} {args.backbone} ctrl={args.control_mode}] "
+            f"val_ap={tta_ap:.5f} f1@tau*={tta_rep['area_calibrated']['val_f1']:.4f} "
+            f"ratio={tta_rep['area_calibrated']['area_ratio']:.2f}",
+            flush=True,
+        )
+        if rep_path.is_file():
+            rep_final = json.loads(rep_path.read_text(encoding="utf-8"))
+            rep_final["final_tta_views"] = int(args.tta_views)
+            rep_final["final_tta_val_ap"] = tta_ap
+            rep_final["final_tta_area_calibrated"] = tta_rep["area_calibrated"]
+            if tta_ap >= best_ap:
+                best_ap = tta_ap
+                best_val_temp = float(tta_rep["area_calibrated"]["temperature"])
+                best_val_thresh = float(tta_rep["area_calibrated"]["threshold"])
+                rep_final["best_val_ap"] = best_ap
+                rep_final["best_val_temperature"] = best_val_temp
+                rep_final["best_val_threshold"] = best_val_thresh
+                rep_final["clears_freeze_gate"] = bool(best_ap > FOLD0_FREEZE_GATE_AP)
+                rep_final["area_calibrated"] = tta_rep["area_calibrated"]
+            rep_final["history"] = history
+            rep_path.write_text(json.dumps(rep_final, indent=2, default=str) + "\n", encoding="utf-8")
+    elif rep_path.is_file():
+        rep_final = json.loads(rep_path.read_text(encoding="utf-8"))
+        rep_final["history"] = history
+        rep_path.write_text(json.dumps(rep_final, indent=2, default=str) + "\n", encoding="utf-8")
 
     if args.mode == "12fold_test" and args.hdf5_root is not None and not args.synthetic_smoke:
         model.load_state_dict(torch.load(best_weights_path, map_location=device, weights_only=True))

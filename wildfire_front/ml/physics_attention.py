@@ -19,6 +19,9 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
+_DCT_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+_FREQ_CACHE: dict[tuple[int, int, str, torch.dtype], torch.Tensor] = {}
+
 
 def _group_count(channels: int, maximum: int = 8) -> int:
     for groups in range(min(maximum, channels), 0, -1):
@@ -65,13 +68,20 @@ def fast_wht_2d_padded(x: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int]]:
 
 
 def _dct_ortho_matrix(size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (size, str(device), dtype)
+    cached = _DCT_CACHE.get(key)
+    if cached is not None:
+        return cached
     k = torch.arange(size, device=device, dtype=dtype).unsqueeze(1)
     n = torch.arange(size, device=device, dtype=dtype).unsqueeze(0)
     mat = torch.cos(math.pi * (n + 0.5) * k / float(size))
     mat[0, :] *= math.sqrt(1.0 / float(size))
     if size > 1:
         mat[1:, :] *= math.sqrt(2.0 / float(size))
-    return mat
+    if len(_DCT_CACHE) >= 64:
+        _DCT_CACHE.clear()
+    _DCT_CACHE[key] = mat.detach()
+    return _DCT_CACHE[key]
 
 
 def fast_dct_2d(x: torch.Tensor) -> torch.Tensor:
@@ -262,10 +272,18 @@ class ShearletSpectralResidualBlock(nn.Module):
         height: int, width: int, device: torch.device, dtype: torch.dtype
     ) -> torch.Tensor:
         """Radial frequency coordinate r in [0, 1] invariant under spatial axis swaps & flips."""
+        key = (height, width, str(device), dtype)
+        cached = _FREQ_CACHE.get(key)
+        if cached is not None:
+            return cached
         fh = torch.linspace(0.0, 1.0, height, device=device, dtype=dtype)
         fw = torch.linspace(0.0, 1.0, width, device=device, dtype=dtype)
         r2 = fh[:, None] ** 2 + fw[None, :] ** 2
-        return torch.clamp(r2 / 2.0, 0.0, 1.0).unsqueeze(0).unsqueeze(0)  # [1, 1, H, W]
+        mask = torch.clamp(r2 / 2.0, 0.0, 1.0).unsqueeze(0).unsqueeze(0).detach()  # [1, 1, H, W]
+        if len(_FREQ_CACHE) >= 64:
+            _FREQ_CACHE.clear()
+        _FREQ_CACHE[key] = mask
+        return mask
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         local_feat = self.local(x)
