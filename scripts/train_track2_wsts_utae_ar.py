@@ -15,11 +15,10 @@ import contextlib
 import hashlib
 import json
 import math
-import os
 import sys
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -28,7 +27,7 @@ import numpy as np
 import torch
 from scipy.ndimage import distance_transform_edt
 from torch.nn import functional as functional
-from torch.utils.data import DataLoader, Dataset, SequentialSampler
+from torch.utils.data import DataLoader, Dataset, Sampler, SequentialSampler
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -235,6 +234,46 @@ def compute_fold_stats(hdf5_root: Path, train_years: Sequence[int]) -> tuple[np.
     return means, stds
 
 
+class FirePoolSampler(Sampler[int]):
+    """Yield every training sample index per epoch grouped into random pools of `pool_fires` fires."""
+
+    def __init__(
+        self,
+        index_map: Sequence[tuple[int, str, Path, int]],
+        *,
+        pool_fires: int = 8,
+        seed: int = 42,
+    ) -> None:
+        super().__init__()
+        self.total = len(index_map)
+        self.pool_fires = max(1, int(pool_fires))
+        self.seed = int(seed)
+        self._epoch = 0
+        grouped: dict[Path, list[int]] = {}
+        for idx, (_, _, fp, _) in enumerate(index_map):
+            grouped.setdefault(fp, []).append(idx)
+        self._fire_groups: list[tuple[Path, list[int]]] = sorted(
+            grouped.items(), key=lambda kv: str(kv[0])
+        )
+
+    def __len__(self) -> int:
+        return self.total
+
+    def __iter__(self) -> Iterator[int]:
+        self._epoch += 1
+        rng = np.random.default_rng(self.seed + self._epoch)
+        order = rng.permutation(len(self._fire_groups))
+        indices_out: list[int] = []
+        for p_start in range(0, len(order), self.pool_fires):
+            pool_indices: list[int] = []
+            for g_idx in order[p_start : p_start + self.pool_fires]:
+                pool_indices.extend(self._fire_groups[int(g_idx)][1])
+            if pool_indices:
+                perm = rng.permutation(len(pool_indices))
+                indices_out.extend(pool_indices[int(k)] for k in perm)
+        return iter(indices_out)
+
+
 class WSTSHDF5Dataset(Dataset[Any]):
     """Official WSTS [5, 43, H, W] sequence dataset strictly obeying fold year splits."""
 
@@ -250,10 +289,12 @@ class WSTSHDF5Dataset(Dataset[Any]):
         is_train: bool = True,
         augment_d4: bool = True,
         return_event_meta: bool = False,
+        cache_dir: Path | None = None,
+        max_cache_bytes: int = 3_000_000_000,
         seed: int = 42,
     ) -> None:
         self.hdf5_root = hdf5_root
-        self.years = tuple(int(y) for y in years)
+        self.years = tuple(int(y) for y in sorted(years))
         self.means = means
         self.stds = stds
         self.history_steps = history_steps
@@ -262,48 +303,91 @@ class WSTSHDF5Dataset(Dataset[Any]):
         self.augment_d4 = augment_d4 and is_train
         self.return_event_meta = return_event_meta
         self.rng = np.random.default_rng(seed)
-        self._h5_handles: OrderedDict[Path, h5py.File] = OrderedDict()
-        self._max_open_handles = 32
+        self._fire_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
+        self._cache_bytes = 0
+        self._max_cache_bytes = max(1, int(max_cache_bytes))
 
-        self.index_map: list[tuple[int, str, Path, int]] = []
+        year_files: list[tuple[int, Path]] = []
         for year in self.years:
             y_dir = _resolve_year_dir(hdf5_root, year)
             for fp in sorted(y_dir.glob("*.hdf5")) + sorted(y_dir.glob("*.h5")):
+                year_files.append((year, fp))
+
+        self.index_map: list[tuple[int, str, Path, int]] = []
+        idx_cache_path = (
+            cache_dir / f".wsts_index_{'_'.join(str(y) for y in self.years)}.json"
+            if cache_dir is not None
+            else None
+        )
+        file_counts: list[tuple[int, str, int]] | None = None
+        if idx_cache_path is not None and idx_cache_path.is_file():
+            with contextlib.suppress(OSError, ValueError, TypeError, KeyError):
+                cached = json.loads(idx_cache_path.read_text(encoding="utf-8"))
+                entries = cached.get("entries", [])
+                if (
+                    int(cached.get("file_count", -1)) == len(year_files)
+                    and len(entries) == len(year_files)
+                    and str(cached.get("hdf5_root", "")) == str(hdf5_root)
+                ):
+                    file_counts = [(int(e[0]), str(e[1]), int(e[2])) for e in entries]
+
+        if file_counts is None:
+            file_counts = []
+            for year, fp in year_files:
                 with h5py.File(fp, "r") as f:
                     n_frames = int(f["data"].shape[0])
-                n_samples = max(0, n_frames - history_steps)
-                for local_idx in range(n_samples):
-                    self.index_map.append((year, fp.stem, fp, local_idx))
+                file_counts.append((year, str(fp), n_frames))
+            if idx_cache_path is not None:
+                with contextlib.suppress(OSError):
+                    idx_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                    idx_cache_path.write_text(
+                        json.dumps(
+                            {
+                                "hdf5_root": str(hdf5_root),
+                                "file_count": len(year_files),
+                                "entries": file_counts,
+                            }
+                        )
+                        + "\n",
+                        encoding="utf-8",
+                    )
+
+        for year, fp_str, n_frames in file_counts:
+            fp = Path(fp_str)
+            n_samples = max(0, n_frames - history_steps)
+            for local_idx in range(n_samples):
+                self.index_map.append((year, fp.stem, fp, local_idx))
         if not self.index_map:
             raise RuntimeError(f"No valid WSTS samples found for years={self.years} in {hdf5_root}")
 
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-        state["_h5_handles"] = OrderedDict()
+        state["_fire_cache"] = OrderedDict()
+        state["_cache_bytes"] = 0
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        self._h5_handles = OrderedDict()
+        self._fire_cache = OrderedDict()
+        self._cache_bytes = 0
 
-    def _open_h5(self, fp: Path) -> h5py.File:
-        handle = self._h5_handles.get(fp)
-        if handle is not None:
-            self._h5_handles.move_to_end(fp)
-            return handle
-        handle = h5py.File(fp, "r")
-        self._h5_handles[fp] = handle
-        while len(self._h5_handles) > self._max_open_handles:
-            _, evicted = self._h5_handles.popitem(last=False)
-            with contextlib.suppress(Exception):
-                evicted.close()
-        return handle
+    def _get_fire_array(self, fp: Path) -> np.ndarray:
+        arr = self._fire_cache.get(fp)
+        if arr is not None:
+            self._fire_cache.move_to_end(fp)
+            return arr
+        with h5py.File(fp, "r") as f:
+            arr = np.asarray(f["data"][:], dtype=np.float32)
+        self._fire_cache[fp] = arr
+        self._cache_bytes += int(arr.nbytes)
+        while len(self._fire_cache) > 1 and self._cache_bytes > self._max_cache_bytes:
+            _, evicted = self._fire_cache.popitem(last=False)
+            self._cache_bytes -= int(evicted.nbytes)
+        return arr
 
     def close(self) -> None:
-        while self._h5_handles:
-            _, handle = self._h5_handles.popitem(last=False)
-            with contextlib.suppress(Exception):
-                handle.close()
+        self._fire_cache.clear()
+        self._cache_bytes = 0
 
     def find_image_index_from_dataset_index(self, index: int) -> tuple[int, str, int]:
         year, name, _, local_idx = self.index_map[index]
@@ -314,8 +398,7 @@ class WSTSHDF5Dataset(Dataset[Any]):
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
         _, _, fp, local_idx = self.index_map[index]
-        f = self._open_h5(fp)
-        imgs = np.asarray(f["data"][local_idx : local_idx + self.history_steps + 1])
+        imgs = self._get_fire_array(fp)[local_idx : local_idx + self.history_steps + 1]
 
         raw_x = imgs[:-1]  # [T, C, H, W]
         y_raw = imgs[-1, -1]
@@ -621,6 +704,32 @@ def _build_synthetic_datasets(seed: int = 42) -> tuple[Dataset[Any], Dataset[Any
     return _SynDS(8, seed), _SynDS(4, seed + 100)
 
 
+def _make_train_loader(
+    ds: Dataset[Any],
+    *,
+    batch_size: int,
+    pool_fires: int,
+    seed: int,
+    pin_memory: bool,
+) -> DataLoader[Any]:
+    if isinstance(ds, WSTSHDF5Dataset):
+        sampler = FirePoolSampler(ds.index_map, pool_fires=pool_fires, seed=seed)
+        return DataLoader(
+            ds,
+            batch_size=batch_size,
+            sampler=sampler,
+            num_workers=0,
+            pin_memory=pin_memory,
+        )
+    return DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=True,
+        num_workers=0,
+        pin_memory=pin_memory,
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Track 2 Physics-Gated UTAE-AR on WSTS")
     parser.add_argument("--hdf5-root", type=Path, default=None)
@@ -689,28 +798,42 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.hdf5_root, fold["train_years"], cache_dir=args.out_dir.parent
         )
         train_ds = WSTSHDF5Dataset(
-            args.hdf5_root, fold["train_years"], means=means, stds=stds, is_train=True, seed=args.seed
+            args.hdf5_root,
+            fold["train_years"],
+            means=means,
+            stds=stds,
+            is_train=True,
+            cache_dir=args.out_dir.parent,
+            max_cache_bytes=3_000_000_000,
+            seed=args.seed,
         )
         val_ds = WSTSHDF5Dataset(
-            args.hdf5_root, [fold["val_year"]], means=means, stds=stds, is_train=False, seed=args.seed + 1
+            args.hdf5_root,
+            [fold["val_year"]],
+            means=means,
+            stds=stds,
+            is_train=False,
+            cache_dir=args.out_dir.parent,
+            max_cache_bytes=800_000_000,
+            seed=args.seed + 1,
         )
         expected_val_year = int(fold["val_year"])
 
-    num_w = 0 if (args.synthetic_smoke or os.name == "nt") else min(2, os.cpu_count() or 2)
-    train_loader = DataLoader(
+    num_w = 0
+    pin_mem = device.type == "cuda"
+    train_loader = _make_train_loader(
         train_ds,
         batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=num_w,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(num_w > 0),
+        pool_fires=8,
+        seed=args.seed,
+        pin_memory=pin_mem,
     )
     val_loader = DataLoader(
         val_ds,
         batch_size=1,
         sampler=SequentialSampler(cast(Any, val_ds)),
         num_workers=0,
-        pin_memory=(device.type == "cuda"),
+        pin_memory=pin_mem,
     )
 
     model = PhysicsGatedUTAEAR(
@@ -733,15 +856,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.pretrain_hdf5_root, pt_years, cache_dir=args.out_dir.parent
         )
         pt_ds = WSTSHDF5Dataset(
-            args.pretrain_hdf5_root, pt_years, means=pt_means, stds=pt_stds, is_train=True, seed=args.seed
+            args.pretrain_hdf5_root,
+            pt_years,
+            means=pt_means,
+            stds=pt_stds,
+            is_train=True,
+            cache_dir=args.out_dir.parent,
+            max_cache_bytes=3_000_000_000,
+            seed=args.seed,
         )
-        pt_loader = DataLoader(
+        pt_loader = _make_train_loader(
             pt_ds,
             batch_size=args.batch_size,
-            shuffle=True,
-            num_workers=num_w,
-            pin_memory=(device.type == "cuda"),
-            persistent_workers=(num_w > 0),
+            pool_fires=8,
+            seed=args.seed + 11,
+            pin_memory=pin_mem,
         )
         pt_opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
         for p_ep in range(1, args.pretrain_epochs + 1):
@@ -767,6 +896,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"loss={float(p_acc_t.item()) / max(1, len(pt_loader)):.4f}",
                 flush=True,
             )
+        pt_ds.close()
 
     # Initialize EMA AFTER optional external pretraining so random weights never enter shadow
     ema = ModelEMA(model, decay=0.999)
@@ -840,7 +970,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ema.update(model)
             loss_acc_t = loss_acc_t + loss.detach()
             n_b += 1
-            if epoch == 1 and b_idx > 0 and b_idx % 200 == 0:
+            if epoch == 1 and b_idx in (50, 200, 400):
                 print(
                     f"[Track2 fold={args.fold_id} {args.backbone}] ep=1 "
                     f"batch={b_idx}/{len(train_loader)} elapsed={time.perf_counter() - t0:.1f}s",
@@ -973,7 +1103,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.hdf5_root, fold["train_years"], cache_dir=args.out_dir.parent
         )
         test_ds = WSTSHDF5Dataset(
-            args.hdf5_root, [fold["test_year"]], means=means_t, stds=stds_t, is_train=False, seed=args.seed + 99
+            args.hdf5_root,
+            [fold["test_year"]],
+            means=means_t,
+            stds=stds_t,
+            is_train=False,
+            cache_dir=args.out_dir.parent,
+            max_cache_bytes=800_000_000,
+            seed=args.seed + 99,
         )
         test_loader = DataLoader(test_ds, batch_size=1, sampler=SequentialSampler(test_ds), num_workers=0)
         # Strictly apply frozen VAL calibration (temperature, threshold); NEVER fit on TEST
@@ -987,6 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             fixed_temperature=best_val_temp,
             fixed_threshold=best_val_thresh,
         )
+        test_ds.close()
         test_report = {
             "schema": "wfd_track2_12fold_single_test_v1",
             "fold_id": args.fold_id,
@@ -1001,6 +1139,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         (args.out_dir / f"FOLD_{args.fold_id:02d}_TEST_REPORT.json").write_text(
             json.dumps(test_report, indent=2, default=str) + "\n", encoding="utf-8"
         )
+    if hasattr(train_ds, "close"):
+        train_ds.close()
+    if hasattr(val_ds, "close"):
+        val_ds.close()
     return 0
 
 

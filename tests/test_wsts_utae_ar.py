@@ -13,6 +13,7 @@ import torch
 from torch.utils.data import DataLoader, Dataset, SequentialSampler
 
 from scripts.train_track2_wsts_utae_ar import (
+    FirePoolSampler,
     WSTSHDF5Dataset,
     _resolve_year_dir,
     compute_fold_stats,
@@ -136,6 +137,10 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
         arr = np.zeros((6, 23, 73, 91), dtype=np.float32)
         arr[:, -1, 10:20, 15:25] = 1.0
         f.create_dataset("data", data=arr)
+    with h5py.File(y2018 / "fire_003.hdf5", "w") as f:
+        arr2 = np.zeros((7, 23, 48, 52), dtype=np.float32)
+        arr2[:, -1, 5:15, 5:15] = 1.0
+        f.create_dataset("data", data=arr2)
 
     cache_root = tmp_path / "writable_cache"
     means, stds, pos_w = compute_fold_stats_and_pos_weight(
@@ -145,13 +150,33 @@ def test_batched_tiled_eval_export_odd_shape_and_cache_dir(tmp_path: Path) -> No
     assert not (tmp_path / "ro_input" / ".wsts_fold_stats_2018.json").exists()
     assert means.shape == (23,) and stds.shape == (23,) and pos_w >= 1.0
 
-    ds_h5 = WSTSHDF5Dataset(tmp_path / "ro_input", [2018], means=means, stds=stds, is_train=True, seed=1)
-    assert len(ds_h5) == 1
-    _ = ds_h5[0]
+    ds_h5 = WSTSHDF5Dataset(
+        tmp_path / "ro_input",
+        [2018],
+        means=means,
+        stds=stds,
+        is_train=True,
+        cache_dir=cache_root,
+        max_cache_bytes=1_000_000,
+        seed=1,
+    )
+    assert (cache_root / ".wsts_index_2018.json").is_file()
+    assert len(ds_h5) == 3
+
+    sampler = FirePoolSampler(ds_h5.index_map, pool_fires=1, seed=7)
+    ep1 = list(sampler)
+    ep2 = list(sampler)
+    assert sorted(ep1) == list(range(len(ds_h5)))
+    assert sorted(ep2) == list(range(len(ds_h5)))
+
+    for idx_s in ep1:
+        _ = ds_h5[idx_s]
+    assert len(ds_h5._fire_cache) == 1  # tiny budget forces LRU eviction between fires
     ds_reloaded = pickle.loads(pickle.dumps(ds_h5))
-    assert len(ds_reloaded) == 1
+    assert len(ds_reloaded) == 3
     _ = ds_reloaded[0]
     ds_h5.close()
+    assert len(ds_h5._fire_cache) == 0 and ds_h5._cache_bytes == 0
     ds_reloaded.close()
 
     class _OddDS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
