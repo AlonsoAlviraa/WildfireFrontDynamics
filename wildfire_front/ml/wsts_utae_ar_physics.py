@@ -69,6 +69,9 @@ class WSTSUTAEARSpec:
     rollout_steps: int = 1
     use_shearlet: bool = True
     use_physics_attention: bool = True
+    drop_path_rate: float = 0.15
+    bottleneck_dropout: float = 0.10
+    input_noise_std: float = 0.03
     control_mode: ControlMode = "none"
 
 
@@ -186,6 +189,7 @@ class PhysicsGatedUTAEAR(nn.Module):
             in_chans=spec.input_channels,
             pretrained=spec.pretrained,
             allow_offline_fallback=spec.allow_offline_init_fallback,
+            drop_path_rate=spec.drop_path_rate,
         )
         self.encoder = encoder_mod
         enc_channels: list[int] = list(encoder_mod.feature_info.channels())
@@ -194,6 +198,13 @@ class PhysicsGatedUTAEAR(nn.Module):
         self.stage_indices = (0, 1, 2, 3)
         reductions = list(encoder_mod.feature_info.reduction())
         self.physics_stage = 1 if (len(reductions) > 1 and int(reductions[0]) < 4) else 0
+
+        excluded_noise = set(range(16, 33)) | {7, 13, 35, 39, 40, 41, 42}
+        cont_mask = torch.tensor(
+            [ch_i not in excluded_noise for ch_i in range(spec.input_channels)],
+            dtype=torch.bool,
+        ).view(1, 1, spec.input_channels, 1, 1)
+        self.register_buffer("cont_noise_mask", cont_mask, persistent=False)
 
         s0, s1, s2, s3 = (enc_channels[i] for i in self.stage_indices)
         d_b = min(s3, 256)
@@ -207,6 +218,7 @@ class PhysicsGatedUTAEAR(nn.Module):
             nn.GroupNorm(_group_count(d_b), d_b),
             nn.SiLU(inplace=True),
         )
+        self.bottleneck_drop = nn.Dropout2d(spec.bottleneck_dropout)
 
         # Physics directional conditioning aligned to stride-4 (32x32 on 128px tiles, +-3 km)
         phys_ch = s1 if self.physics_stage == 1 else s0
@@ -243,15 +255,27 @@ class PhysicsGatedUTAEAR(nn.Module):
         in_chans: int,
         pretrained: bool,
         allow_offline_fallback: bool,
+        drop_path_rate: float = 0.0,
     ) -> tuple[Any, bool]:
+        def _create(is_pre: bool) -> Any:
+            try:
+                return timm.create_model(
+                    name,
+                    pretrained=is_pre,
+                    features_only=True,
+                    in_chans=in_chans,
+                    drop_path_rate=drop_path_rate,
+                )
+            except TypeError:
+                return timm.create_model(
+                    name,
+                    pretrained=is_pre,
+                    features_only=True,
+                    in_chans=in_chans,
+                )
+
         try:
-            mod = timm.create_model(
-                name,
-                pretrained=pretrained,
-                features_only=True,
-                in_chans=in_chans,
-            )
-            return mod, pretrained
+            return _create(pretrained), pretrained
         except Exception as exc:
             if pretrained and allow_offline_fallback:
                 logging.getLogger(__name__).warning(
@@ -259,15 +283,7 @@ class PhysicsGatedUTAEAR(nn.Module):
                     name,
                     exc,
                 )
-                return (
-                    timm.create_model(
-                        name,
-                        pretrained=False,
-                        features_only=True,
-                        in_chans=in_chans,
-                    ),
-                    False,
-                )
+                return _create(False), False
             raise
 
     @staticmethod
@@ -304,6 +320,12 @@ class PhysicsGatedUTAEAR(nn.Module):
         else:
             obs_in = observations
 
+        if self.training and self.spec.input_noise_std > 0.0:
+            cont_mask = self.cont_noise_mask
+            assert isinstance(cont_mask, torch.Tensor)
+            noise = torch.randn_like(obs_in) * self.spec.input_noise_std
+            obs_in = torch.where(cont_mask, obs_in + noise, obs_in)
+
         last_frame = obs_in[:, -1]
         fire_cur = last_frame[:, WSTS_ACTIVE_FIRE_CHANNEL : WSTS_ACTIVE_FIRE_CHANNEL + 1]
         fire_prev = (
@@ -325,7 +347,7 @@ class PhysicsGatedUTAEAR(nn.Module):
         h_state = torch.zeros_like(fused_b)
         for t in range(steps):
             h_state = self.convgru(b_seq[:, t], h_state)
-        bottleneck = fused_b + self.ar_step(h_state)
+        bottleneck = self.bottleneck_drop(fused_b + self.ar_step(h_state))
 
         s2 = self._temporal_pool_skip(feats[2], attn)
         s1 = self._temporal_pool_skip(feats[1], attn)
@@ -401,8 +423,8 @@ class PhysicsGatedUTAEAR(nn.Module):
 
 def soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
     probs = torch.sigmoid(logits)
-    inter = (probs * targets).sum(dim=(-2, -1))
-    denom = probs.sum(dim=(-2, -1)) + targets.sum(dim=(-2, -1))
+    inter = (probs * targets).sum(dim=(0, 2, 3))
+    denom = probs.sum(dim=(0, 2, 3)) + targets.sum(dim=(0, 2, 3))
     return (1.0 - (2.0 * inter + 1e-4) / (denom + 1e-4)).mean()
 
 
@@ -425,7 +447,7 @@ def wsts_focal_dice_tsdf_loss(
             gamma=2.0,
         )
         dice = soft_dice_loss(lg_f, tgt_f)
-        total = 0.7 * focal + 0.3 * dice
+        total = 0.75 * focal + 0.25 * dice
         if tsdf_pred is not None and tsdf_target is not None:
             total = total + 0.15 * functional.smooth_l1_loss(tsdf_pred.float(), tsdf_target.float())
     return total

@@ -11,6 +11,7 @@ Strictly enforces:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -135,6 +136,93 @@ def expand_wsts_23_to_43(
 
     expanded = torch.cat((x_norm[:, :16], one_hot, x_norm[:, 17:], binary_af, degree_cos), dim=1)
     return torch.nan_to_num(expanded, nan=0.0).numpy()
+
+
+def expand_wsts_23_to_43_torch(
+    raw_batch: torch.Tensor,
+    means_t: torch.Tensor,
+    stds_t: torch.Tensor,
+) -> torch.Tensor:
+    """Vectorized torch [B, T, 23, H, W] -> [B, T, 43, H, W] matching `expand_wsts_23_to_43` on CPU/GPU."""
+    if raw_batch.ndim != 5:
+        raise ValueError(f"Expected 5D [B, T, C, H, W] tensor, got {tuple(raw_batch.shape)}")
+    b_sz, t_len, ch, height, width = raw_batch.shape
+    x = raw_batch.float()
+    if ch == 43:
+        return torch.nan_to_num(x, nan=0.0)
+    if ch != 23:
+        raise ValueError(f"Expected 23 or 43 input channels, got {ch}")
+
+    af_raw = torch.nan_to_num(x[:, :, -1:, :, :], nan=0.0)
+    binary_af = (af_raw > 0.0).float()
+
+    lc_raw = torch.nan_to_num(x[:, :, 16, :, :], nan=17.0).long() - 1
+    lc_clamped = torch.where((lc_raw < 0) | (lc_raw > 16), torch.full_like(lc_raw, 16), lc_raw)
+    one_hot = torch.zeros((b_sz, t_len, 17, height, width), dtype=torch.float32, device=x.device)
+    one_hot.scatter_(2, lc_clamped.unsqueeze(2), 1.0)
+
+    x_flat = x.reshape(b_sz * t_len, 23, height, width)
+    x_sine_f, deg_cos_f = sine_encode_and_cosines(x_flat, WSTS_DEGREE_SOURCE_CHANNELS)
+    x_sine = x_sine_f.reshape(b_sz, t_len, 23, height, width)
+    degree_cos = deg_cos_f.reshape(b_sz, t_len, len(WSTS_DEGREE_SOURCE_CHANNELS), height, width)
+
+    m_v = means_t.reshape(1, 1, 23, 1, 1).to(device=x.device, dtype=torch.float32).clone()
+    s_v = stds_t.reshape(1, 1, 23, 1, 1).clamp_min(1e-6).to(device=x.device, dtype=torch.float32).clone()
+    m_v[:, :, [7, 13, 16, 19]] = 0.0
+    s_v[:, :, [7, 13, 16, 19]] = 1.0
+    x_norm = torch.nan_to_num((x_sine - m_v) / s_v, nan=0.0)
+
+    expanded = torch.cat((x_norm[:, :, :16], one_hot, x_norm[:, :, 17:], binary_af, degree_cos), dim=2)
+    return torch.nan_to_num(expanded, nan=0.0)
+
+
+def _stage_one_fp16_npy(fp: Path, out_y_dir: Path) -> None:
+    dst = out_y_dir / f"{fp.stem}.npy"
+    if dst.is_file():
+        return
+    with h5py.File(fp, "r") as f:
+        raw = np.asarray(f["data"][:], dtype=np.float32)
+    finite = np.isfinite(raw)
+    fp16_arr = np.where(finite, np.clip(raw, -65000.0, 65000.0), np.nan).astype(np.float16)
+    tmp = out_y_dir / f".tmp_{fp.stem}.npy"
+    with tmp.open("wb") as fh:
+        np.save(fh, fp16_arr, allow_pickle=False)
+    tmp.replace(dst)
+
+
+def stage_fold_to_fp16_mmap(
+    hdf5_root: Path,
+    years: Sequence[int],
+    stage_dir: Path,
+    *,
+    max_workers: int = 4,
+) -> Path:
+    """Decompress WSTS HDF5 events once into float16 uncompressed `.npy` files for fast mmap slicing."""
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    for year in sorted({int(y) for y in years}):
+        y_dir = _resolve_year_dir(hdf5_root, year)
+        fps = sorted(y_dir.glob("*.hdf5")) + sorted(y_dir.glob("*.h5"))
+        out_y_dir = stage_dir / str(year)
+        out_y_dir.mkdir(parents=True, exist_ok=True)
+        done_marker = out_y_dir / ".DONE"
+        if done_marker.is_file() and all((out_y_dir / f"{fp.stem}.npy").is_file() for fp in fps):
+            print(f"[Track2 Stage] year={year} already staged ({len(fps)} files)", flush=True)
+            continue
+
+        t0 = time.perf_counter()
+        done_count = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, int(max_workers))) as pool:
+            futs = [pool.submit(_stage_one_fp16_npy, fp, out_y_dir) for fp in fps]
+            for fut in concurrent.futures.as_completed(futs):
+                fut.result()
+                done_count += 1
+                if done_count % 50 == 0 or done_count == len(fps):
+                    print(
+                        f"[Track2 Stage] year={year} done={done_count}/{len(fps)} elapsed={time.perf_counter() - t0:.1f}s",
+                        flush=True,
+                    )
+        done_marker.write_text(f"{len(fps)}\n", encoding="utf-8")
+    return stage_dir
 
 
 def compute_fold_stats_and_pos_weight(
@@ -292,6 +380,8 @@ class WSTSHDF5Dataset(Dataset[Any]):
         return_event_meta: bool = False,
         cache_dir: Path | None = None,
         max_cache_bytes: int = 3_000_000_000,
+        mmap_dir: Path | None = None,
+        return_raw_23: bool = False,
         seed: int = 42,
     ) -> None:
         self.hdf5_root = hdf5_root
@@ -303,8 +393,11 @@ class WSTSHDF5Dataset(Dataset[Any]):
         self.is_train = is_train
         self.augment_d4 = augment_d4 and is_train
         self.return_event_meta = return_event_meta
+        self.mmap_dir = mmap_dir
+        self.return_raw_23 = bool(return_raw_23)
         self.rng = np.random.default_rng(seed)
         self._fire_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
+        self._mmap_cache: OrderedDict[Path, np.ndarray] = OrderedDict()
         self._cache_bytes = 0
         self._max_cache_bytes = max(1, int(max_cache_bytes))
 
@@ -364,13 +457,30 @@ class WSTSHDF5Dataset(Dataset[Any]):
     def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
         state["_fire_cache"] = OrderedDict()
+        state["_mmap_cache"] = OrderedDict()
         state["_cache_bytes"] = 0
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
         self._fire_cache = OrderedDict()
+        self._mmap_cache = OrderedDict()
         self._cache_bytes = 0
+
+    def _get_fire_slice(self, year: int, fp: Path, start: int, end: int) -> np.ndarray:
+        if self.mmap_dir is not None:
+            npy_path = self.mmap_dir / str(year) / f"{fp.stem}.npy"
+            if npy_path.is_file():
+                mm = self._mmap_cache.get(npy_path)
+                if mm is None:
+                    mm = np.load(npy_path, mmap_mode="r")
+                    self._mmap_cache[npy_path] = mm
+                    while len(self._mmap_cache) > 128:
+                        self._mmap_cache.popitem(last=False)
+                else:
+                    self._mmap_cache.move_to_end(npy_path)
+                return np.asarray(mm[start:end], dtype=np.float32)
+        return self._get_fire_array(fp)[start:end]
 
     def _get_fire_array(self, fp: Path) -> np.ndarray:
         arr = self._fire_cache.get(fp)
@@ -388,6 +498,7 @@ class WSTSHDF5Dataset(Dataset[Any]):
 
     def close(self) -> None:
         self._fire_cache.clear()
+        self._mmap_cache.clear()
         self._cache_bytes = 0
 
     def find_image_index_from_dataset_index(self, index: int) -> tuple[int, str, int]:
@@ -398,8 +509,8 @@ class WSTSHDF5Dataset(Dataset[Any]):
         return len(self.index_map)
 
     def __getitem__(self, index: int) -> tuple[torch.Tensor, ...]:
-        _, _, fp, local_idx = self.index_map[index]
-        imgs = self._get_fire_array(fp)[local_idx : local_idx + self.history_steps + 1]
+        year, _, fp, local_idx = self.index_map[index]
+        imgs = self._get_fire_slice(year, fp, local_idx, local_idx + self.history_steps + 1)
 
         raw_x = imgs[:-1]  # [T, C, H, W]
         y_raw = imgs[-1, -1]
@@ -408,6 +519,13 @@ class WSTSHDF5Dataset(Dataset[Any]):
         if self.is_train:
             # Crop 23-ch tensor BEFORE 23->43 expansion (4-8x less allocation & faster I/O)
             raw_crop, y_crop = self._fire_offset_crop(raw_x, y, self.crop_size)
+            if self.return_raw_23:
+                tsdf_raw = torch.from_numpy(_binary_tsdf(y_crop > 0.5)).unsqueeze(0)
+                return (
+                    torch.from_numpy(np.asarray(raw_crop, dtype=np.float32).copy()),
+                    torch.from_numpy(y_crop.copy()),
+                    tsdf_raw,
+                )
             x = expand_wsts_23_to_43(raw_crop, self.means, self.stds)
             xt = torch.from_numpy(x)
             yt = torch.from_numpy(y_crop).unsqueeze(0)
@@ -419,6 +537,11 @@ class WSTSHDF5Dataset(Dataset[Any]):
             tsdf = torch.from_numpy(_binary_tsdf(y_sq.numpy() > 0.5)).unsqueeze(0)
             return xt, y_sq, tsdf
 
+        if self.return_raw_23:
+            return (
+                torch.from_numpy(np.asarray(raw_x, dtype=np.float32).copy()),
+                torch.from_numpy(y.copy()),
+            )
         x = expand_wsts_23_to_43(raw_x, self.means, self.stds)
         return torch.from_numpy(x), torch.from_numpy(y)
 
@@ -456,7 +579,9 @@ def _iter_tiled_scene_logits(
     *,
     tile_size: int = 128,
     tta_views: int = 1,
-    tile_batch_size: int = 16,
+    tile_batch_size: int = 64,
+    means_t: torch.Tensor | None = None,
+    stds_t: torch.Tensor | None = None,
     ctrl_seed: int = 1337,
 ) -> list[tuple[int, int, int, int, np.ndarray]]:
     """Infer all non-overlapping `tile_size` tiles of [1, T, C, H, W] in batched GPU chunks."""
@@ -489,6 +614,10 @@ def _iter_tiled_scene_logits(
     results: list[tuple[int, int, int, int, np.ndarray]] = []
     for start in range(0, len(coords), tile_bs):
         batch_tiles = stacked[start : start + tile_bs].to(device, non_blocking=True)
+        if batch_tiles.shape[2] == 23:
+            if means_t is None or stds_t is None:
+                raise ValueError("means_t and stds_t are required when evaluating raw 23-channel scenes")
+            batch_tiles = expand_wsts_23_to_43_torch(batch_tiles, means_t, stds_t)
         with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
             if tta_views > 1:
                 logits_b = predict_with_d4_tta(
@@ -515,13 +644,15 @@ def evaluate_tiled128(
     expected_year: int | None,
     tile_size: int = 128,
     tta_views: int = 1,
-    tile_batch_size: int = 32,
+    tile_batch_size: int = 64,
     fit_calibration: bool = True,
     fixed_temperature: float = 1.0,
     fixed_threshold: float = 0.5,
     max_cal_pixels: int = 2_000_000,
     export_npz_path: Path | None = None,
     export_size: int = 64,
+    means: np.ndarray | None = None,
+    stds: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Evaluate pooled valid-pixel AP across exact non-overlapping 128px tiles (zero TEST calibration leak)."""
     acc = EventAPAccumulator()
@@ -530,6 +661,9 @@ def evaluate_tiled128(
     cal_kept = 0
     n_total = len(loader)
     per_sample_budget = max(512, max_cal_pixels // max(1, n_total))
+
+    means_t = torch.from_numpy(means.astype(np.float32)).to(device) if means is not None else None
+    stds_t = torch.from_numpy(stds.astype(np.float32)).to(device) if stds is not None else None
 
     tp_tot, fp_tot, fn_tot, pos_tot, pred_tot = 0.0, 0.0, 0.0, 0.0, 0.0
     temp_safe = max(1e-3, float(fixed_temperature))
@@ -555,10 +689,12 @@ def evaluate_tiled128(
                 tile_size=tile_size,
                 tta_views=tta_views,
                 tile_batch_size=tile_batch_size,
+                means_t=means_t,
+                stds_t=stds_t,
                 ctrl_seed=1337 + idx,
             )
             full_logits: torch.Tensor | None = None
-            _, _, _, height, width = inputs.shape
+            _, _, ch_in, height, width = inputs.shape
             if export_npz_path is not None:
                 full_logits = torch.zeros((1, 1, height, width), dtype=torch.float32)
 
@@ -592,7 +728,12 @@ def evaluate_tiled128(
                     fn_tot += tgt_area - inter
 
             if full_logits is not None:
-                feat_last = inputs[:, -1, feat_idx].float()
+                if ch_in == 23:
+                    assert means_t is not None and stds_t is not None
+                    last_exp = expand_wsts_23_to_43_torch(inputs[:, -1:].to(device), means_t, stds_t)
+                    feat_last = last_exp[:, 0, feat_idx].cpu()
+                else:
+                    feat_last = inputs[:, -1, feat_idx].float()
                 labels_4d = labels.float().unsqueeze(1)
                 if height < export_size or width < export_size:
                     pad_h, pad_w = max(0, export_size - height), max(0, export_size - width)
@@ -651,6 +792,99 @@ def evaluate_tiled128(
     return ap_report
 
 
+@torch.no_grad()
+def evaluate_ensemble_tiled128(
+    models_and_temps: Sequence[tuple[torch.nn.Module, float]],
+    loader: DataLoader[Any],
+    device: torch.device,
+    *,
+    expected_year: int | None,
+    tile_size: int = 128,
+    tta_views: int = 4,
+    tile_batch_size: int = 64,
+    max_cal_pixels: int = 2_000_000,
+    means: np.ndarray | None = None,
+    stds: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Evaluate multi-backbone temperature-calibrated ensemble AP across exact non-overlapping 128px tiles."""
+    if not models_and_temps:
+        raise ValueError("models_and_temps must be non-empty")
+    was_training = [m.training for m, _ in models_and_temps]
+    for m, _ in models_and_temps:
+        m.eval()
+    means_t = torch.from_numpy(means.astype(np.float32)).to(device) if means is not None else None
+    stds_t = torch.from_numpy(stds.astype(np.float32)).to(device) if stds is not None else None
+    acc = EventAPAccumulator()
+    cal_logits: list[np.ndarray] = []
+    cal_targets: list[np.ndarray] = []
+    cal_kept = 0
+    n_total = len(loader)
+    per_sample_budget = max(512, max_cal_pixels // max(1, n_total))
+    t_ev0 = time.perf_counter()
+
+    try:
+        for idx, batch in enumerate(loader):
+            inputs, labels = batch[0], batch[1]
+            event_id = (
+                ordered_event_id(loader, idx, expected_year=expected_year)
+                if expected_year is not None
+                else f"synthetic/ev_{idx:03d}"
+            )
+            preds_per_model = [
+                _iter_tiled_scene_logits(
+                    m,
+                    inputs,
+                    device,
+                    tile_size=tile_size,
+                    tta_views=tta_views,
+                    tile_batch_size=tile_batch_size,
+                    means_t=means_t,
+                    stds_t=stds_t,
+                    ctrl_seed=1337 + idx,
+                )
+                for m, _ in models_and_temps
+            ]
+            for tile_i, (top, left, vh, vw, _) in enumerate(preds_per_model[0]):
+                prob_sum = np.zeros((vh * vw,), dtype=np.float64)
+                for m_idx, (_, temp_m) in enumerate(models_and_temps):
+                    lg_m = preds_per_model[m_idx][tile_i][4].ravel()
+                    t_safe = max(1e-3, float(temp_m))
+                    prob_sum += 1.0 / (1.0 + np.exp(-np.clip(lg_m / t_safe, -40.0, 40.0)))
+                probs = np.clip(prob_sum / float(len(models_and_temps)), 1e-6, 1.0 - 1e-6)
+                ens_logit = np.log(probs / (1.0 - probs)).astype(np.float32)
+                t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
+                acc.add(event_id, probs, t_np)
+                if cal_kept < max_cal_pixels:
+                    stride = max(1, ens_logit.size // per_sample_budget)
+                    l_sub = ens_logit[::stride]
+                    t_sub = t_np[::stride].astype(np.float32)
+                    cal_logits.append(l_sub)
+                    cal_targets.append(t_sub)
+                    cal_kept += int(l_sub.size)
+            if n_total >= 500 and (idx + 1) % 1000 == 0:
+                print(
+                    f"[Track2 Ensemble Eval] {idx + 1}/{n_total} elapsed={time.perf_counter() - t_ev0:.1f}s",
+                    flush=True,
+                )
+    finally:
+        for (m, _), wt in zip(models_and_temps, was_training, strict=True):
+            m.train(wt)
+
+    ap_report = acc.finish()
+    cal: dict[str, Any] = (
+        dict(
+            calibrate_temperature_and_area_threshold(
+                np.concatenate(cal_logits), np.concatenate(cal_targets)
+            )
+        )
+        if cal_logits
+        else {"temperature": 1.0, "threshold": 0.5, "val_f1": 0.0, "val_iou": 0.0, "area_ratio": 1.0}
+    )
+    cal["calibration_fitted_on"] = "val"
+    ap_report["area_calibrated"] = cal
+    return ap_report
+
+
 @preserve_training_mode
 def export_val_logits_npz(
     model: torch.nn.Module,
@@ -662,7 +896,9 @@ def export_val_logits_npz(
     export_size: int = 64,
     tile_size: int = 128,
     tta_views: int = 1,
-    tile_batch_size: int = 16,
+    tile_batch_size: int = 64,
+    means: np.ndarray | None = None,
+    stds: np.ndarray | None = None,
 ) -> Path:
     """Export tiled-reconstructed downsampled VAL features, logits, binary targets & event_ids for Track 3 DUDES."""
     feat_idx = [39, 38, 7, 40, 13, 41, 35, 42, 0, 1, 2, 12]
@@ -671,6 +907,8 @@ def export_val_logits_npz(
     targets_out: list[np.ndarray] = []
     events_out: list[str] = []
 
+    means_t = torch.from_numpy(means.astype(np.float32)).to(device) if means is not None else None
+    stds_t = torch.from_numpy(stds.astype(np.float32)).to(device) if stds is not None else None
     with torch.no_grad():
         for idx, batch in enumerate(loader):
             inputs, labels = batch[0], batch[1]
@@ -679,7 +917,7 @@ def export_val_logits_npz(
                 if expected_year is not None
                 else f"synthetic/ev_{idx:03d}"
             )
-            _, _, _, height, width = inputs.shape
+            _, _, ch_in, height, width = inputs.shape
             full_logits = torch.zeros((1, 1, height, width), dtype=torch.float32)
             tile_preds = _iter_tiled_scene_logits(
                 model,
@@ -688,12 +926,19 @@ def export_val_logits_npz(
                 tile_size=tile_size,
                 tta_views=tta_views,
                 tile_batch_size=tile_batch_size,
+                means_t=means_t,
+                stds_t=stds_t,
                 ctrl_seed=1337 + idx,
             )
             for top, left, vh, vw, tile_logits_2d in tile_preds:
                 full_logits[0, 0, top : top + vh, left : left + vw] = torch.from_numpy(tile_logits_2d)
 
-            feat_last = inputs[:, -1, feat_idx].float()
+            if ch_in == 23:
+                assert means_t is not None and stds_t is not None
+                last_exp = expand_wsts_23_to_43_torch(inputs[:, -1:].to(device), means_t, stds_t)
+                feat_last = last_exp[:, 0, feat_idx].cpu()
+            else:
+                feat_last = inputs[:, -1, feat_idx].float()
             labels_4d = labels.float().unsqueeze(1)
             if height < export_size or width < export_size:
                 pad_h, pad_w = max(0, export_size - height), max(0, export_size - width)
@@ -799,17 +1044,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--backbone", default="resnet18")
     parser.add_argument("--pretrained", action="store_true")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--epochs", type=int, default=15)
+    parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--weight-decay", type=float, default=2e-2)
+    parser.add_argument("--warmup-epochs", type=int, default=1)
+    parser.add_argument("--drop-path-rate", type=float, default=0.15)
     parser.add_argument("--tta-views", type=int, default=4)
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--pretrain-hdf5-root", type=Path, default=None)
     parser.add_argument("--pretrain-years", nargs="*", type=int, default=())
     parser.add_argument("--pretrain-epochs", type=int, default=3)
-    parser.add_argument("--eval-every", type=int, default=2)
+    parser.add_argument("--eval-every", type=int, default=3)
     parser.add_argument("--num-workers", type=int, default=-1)
     parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
+    parser.add_argument("--mmap-dir", type=Path, default=None)
     parser.add_argument("--export-val-npz", type=Path, default=None)
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
@@ -847,9 +1096,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     use_amp, amp_dtype, use_scaler = _resolve_amp(device)
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
+    use_mmap = args.mmap_dir is not None and not args.synthetic_smoke
     num_w = (
         0
-        if (os.name == "nt" or args.synthetic_smoke)
+        if (os.name == "nt" or args.synthetic_smoke or use_mmap)
         else (2 if args.num_workers < 0 else max(0, int(args.num_workers)))
     )
     train_cache_bytes = (
@@ -857,6 +1107,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         if num_w > 0
         else int(args.max_cache_bytes)
     )
+    means: np.ndarray | None = None
+    stds: np.ndarray | None = None
+    means_t: torch.Tensor | None = None
+    stds_t: torch.Tensor | None = None
     if args.synthetic_smoke:
         train_ds, val_ds = _build_synthetic_datasets(args.seed)
         expected_val_year: int | None = None
@@ -869,6 +1123,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         means, stds, pos_weight = compute_fold_stats_and_pos_weight(
             args.hdf5_root, fold["train_years"], cache_dir=args.out_dir.parent
         )
+        means_t = torch.from_numpy(means.astype(np.float32)).to(device)
+        stds_t = torch.from_numpy(stds.astype(np.float32)).to(device)
         train_ds = WSTSHDF5Dataset(
             args.hdf5_root,
             fold["train_years"],
@@ -877,6 +1133,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             is_train=True,
             cache_dir=args.out_dir.parent,
             max_cache_bytes=train_cache_bytes,
+            mmap_dir=args.mmap_dir,
+            return_raw_23=use_mmap,
             seed=args.seed,
         )
         val_ds = WSTSHDF5Dataset(
@@ -887,6 +1145,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             is_train=False,
             cache_dir=args.out_dir.parent,
             max_cache_bytes=800_000_000,
+            mmap_dir=args.mmap_dir,
+            return_raw_23=use_mmap,
             seed=args.seed + 1,
         )
         expected_val_year = int(fold["val_year"])
@@ -914,6 +1174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         WSTSUTAEARSpec(
             backbone_name=args.backbone,
             pretrained=bool(args.pretrained and not args.synthetic_smoke),
+            drop_path_rate=args.drop_path_rate,
             control_mode=args.control_mode,
         )
     ).to(device)
@@ -974,10 +1235,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     # Initialize EMA AFTER optional external pretraining so random weights never enter shadow
     ema = ModelEMA(model, decay=0.999)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-2)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=max(1, args.epochs * len(train_loader))
-    )
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    total_steps = max(1, args.epochs * len(train_loader))
+    warmup_steps = min(total_steps - 1, max(0, int(args.warmup_epochs) * len(train_loader)))
+
+    def _lr_lambda(step: int) -> float:
+        if warmup_steps > 0 and step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda=_lr_lambda)
+    gpu_rng = np.random.default_rng(args.seed + 77)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     start_epoch = 1
@@ -1024,6 +1293,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                     np.stack([_binary_tsdf(yb[i, 0].detach().cpu().numpy() > 0.5) for i in range(yb.shape[0])], axis=0)
                 ).unsqueeze(1).to(device)
 
+            if xb.shape[2] == 23:
+                assert means_t is not None and stds_t is not None
+                xb = expand_wsts_23_to_43_torch(xb, means_t, stds_t)
+                if isinstance(train_ds, WSTSHDF5Dataset) and train_ds.augment_d4:
+                    ops = gpu_rng.integers(0, 8, size=xb.shape[0])
+                    xb_aug: list[torch.Tensor] = []
+                    yb_aug: list[torch.Tensor] = []
+                    ts_aug: list[torch.Tensor] = []
+                    for i_b in range(xb.shape[0]):
+                        op_i = int(ops[i_b])
+                        if op_i == 0:
+                            xb_aug.append(xb[i_b])
+                            yb_aug.append(yb[i_b])
+                            ts_aug.append(tsdf_tgt[i_b])
+                        else:
+                            xb_aug.append(
+                                transform_sincos_channels_d4(
+                                    xb[i_b : i_b + 1], WSTS_VECTOR_CHANNEL_PAIRS, op_i
+                                )[0]
+                            )
+                            yb_aug.append(
+                                transform_sincos_channels_d4(yb[i_b : i_b + 1], (), op_i)[0]
+                            )
+                            ts_aug.append(
+                                transform_sincos_channels_d4(tsdf_tgt[i_b : i_b + 1], (), op_i)[0]
+                            )
+                    xb = torch.stack(xb_aug, dim=0)
+                    yb = torch.stack(yb_aug, dim=0)
+                    tsdf_tgt = torch.stack(ts_aug, dim=0)
+
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 out = model(xb, return_aux=True, control_seed=args.seed + epoch * 1000 + b_idx)
@@ -1068,8 +1367,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 device,
                 expected_year=expected_val_year,
                 tta_views=1,
-                tile_batch_size=32,
+                tile_batch_size=64,
                 fit_calibration=True,
+                means=means,
+                stds=stds,
             )
             assert model.training is True, "preserve_training_mode must restore model.train()"
             raw_ap = float(raw_rep["micro_average_precision"])
@@ -1088,8 +1389,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         device,
                         expected_year=expected_val_year,
                         tta_views=1,
-                        tile_batch_size=32,
+                        tile_batch_size=64,
                         fit_calibration=True,
+                        means=means,
+                        stds=stds,
                     )
                     ema_ap = float(ema_rep["micro_average_precision"])
                     if ema_ap > cand_ap:
@@ -1195,9 +1498,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             device,
             expected_year=expected_val_year,
             tta_views=args.tta_views,
-            tile_batch_size=32,
+            tile_batch_size=64,
             fit_calibration=True,
             export_npz_path=args.export_val_npz,
+            means=means,
+            stds=stds,
         )
         tta_ap = float(tta_rep["micro_average_precision"])
         print(
@@ -1229,20 +1534,22 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mode == "12fold_test" and args.hdf5_root is not None and not args.synthetic_smoke:
         model.load_state_dict(torch.load(best_weights_path, map_location=device, weights_only=True))
-        means_t, stds_t, _ = compute_fold_stats_and_pos_weight(
+        means_test, stds_test, _ = compute_fold_stats_and_pos_weight(
             args.hdf5_root, fold["train_years"], cache_dir=args.out_dir.parent
         )
         test_ds = WSTSHDF5Dataset(
             args.hdf5_root,
             [fold["test_year"]],
-            means=means_t,
-            stds=stds_t,
+            means=means_test,
+            stds=stds_test,
             is_train=False,
             cache_dir=args.out_dir.parent,
             max_cache_bytes=800_000_000,
+            mmap_dir=args.mmap_dir,
+            return_raw_23=use_mmap,
             seed=args.seed + 99,
         )
-        test_loader = DataLoader(test_ds, batch_size=1, sampler=SequentialSampler(test_ds), num_workers=0)
+        test_loader = DataLoader(test_ds, batch_size=1, sampler=SequentialSampler(cast(Any, test_ds)), num_workers=0)
         # Strictly apply frozen VAL calibration (temperature, threshold); NEVER fit on TEST
         test_rep = evaluate_tiled128(
             model,
@@ -1250,9 +1557,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             device,
             expected_year=int(fold["test_year"]),
             tta_views=args.tta_views,
+            tile_batch_size=64,
             fit_calibration=False,
             fixed_temperature=best_val_temp,
             fixed_threshold=best_val_thresh,
+            means=means_test,
+            stds=stds_test,
         )
         test_ds.close()
         test_report = {

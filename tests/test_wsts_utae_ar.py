@@ -18,9 +18,12 @@ from scripts.train_track2_wsts_utae_ar import (
     _resolve_year_dir,
     compute_fold_stats,
     compute_fold_stats_and_pos_weight,
+    evaluate_ensemble_tiled128,
     evaluate_tiled128,
     expand_wsts_23_to_43,
+    expand_wsts_23_to_43_torch,
     export_val_logits_npz,
+    stage_fold_to_fp16_mmap,
 )
 from wildfire_front.ml.evaluation_mode import preserve_training_mode
 from wildfire_front.ml.wsts_utae_ar_physics import (
@@ -274,3 +277,82 @@ def test_encoder_level_meteorological_control_ablation() -> None:
         y_const = m_const(x)
     assert isinstance(y_none, torch.Tensor) and isinstance(y_const, torch.Tensor)
     assert not torch.allclose(y_none, y_const, atol=1e-5)
+
+
+def test_torch_expansion_parity_fp16_mmap_and_ensemble(tmp_path: Path) -> None:
+    rng = np.random.default_rng(19)
+    raw = rng.normal(2.0, 4.0, size=(5, 23, 32, 32)).astype(np.float32)
+    raw[0, 3, :5, :5] = np.nan
+    raw[:, 16] = rng.integers(0, 20, size=(5, 32, 32)).astype(np.float32)
+    raw[2, 16, :4, :4] = np.nan
+    raw[:, [7, 13, 19]] = rng.uniform(0.0, 360.0, size=(5, 3, 32, 32)).astype(np.float32)
+    raw[:, 22] = rng.choice([0.0, 1230.0], size=(5, 32, 32), p=[0.9, 0.1]).astype(np.float32)
+    means = rng.normal(0.0, 1.0, size=(23,)).astype(np.float32)
+    stds = rng.uniform(0.5, 2.5, size=(23,)).astype(np.float32)
+
+    cpu_exp = expand_wsts_23_to_43(raw, means, stds)
+    torch_exp = expand_wsts_23_to_43_torch(
+        torch.from_numpy(raw).unsqueeze(0),
+        torch.from_numpy(means),
+        torch.from_numpy(stds),
+    )[0].numpy()
+    assert cpu_exp.shape == torch_exp.shape == (5, 43, 32, 32)
+    assert np.allclose(cpu_exp, torch_exp, atol=1e-5, rtol=1e-5)
+
+    y2020 = tmp_path / "h5" / "2020"
+    y2020.mkdir(parents=True)
+    with h5py.File(y2020 / "ev_01.hdf5", "w") as f:
+        arr = rng.normal(0.0, 1.0, size=(7, 23, 64, 64)).astype(np.float32)
+        arr[:, 16] = 4.0
+        arr[:, [7, 13, 19]] = 45.0
+        arr[:, -1] = 0.0
+        arr[:, -1, 20:32, 20:32] = 100.0
+        f.create_dataset("data", data=arr)
+
+    mmap_dir = stage_fold_to_fp16_mmap(tmp_path / "h5", [2020], tmp_path / "mmap", max_workers=2)
+    assert (mmap_dir / "2020" / ".DONE").is_file()
+    assert (mmap_dir / "2020" / "ev_01.npy").is_file()
+
+    ds_mm = WSTSHDF5Dataset(
+        tmp_path / "h5",
+        [2020],
+        means=means,
+        stds=stds,
+        is_train=False,
+        mmap_dir=mmap_dir,
+        return_raw_23=True,
+        cache_dir=tmp_path / "cache",
+    )
+    x0, y0 = ds_mm[0]
+    assert x0.shape == (5, 23, 64, 64) and y0.shape == (64, 64)
+
+    loader = DataLoader(ds_mm, batch_size=1, sampler=SequentialSampler(ds_mm))
+    m1 = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False))
+    m2 = PhysicsGatedUTAEAR(WSTSUTAEARSpec(backbone_name="resnet18", pretrained=False))
+    out_npz = tmp_path / "raw23_export.npz"
+    rep = evaluate_tiled128(
+        m1,
+        loader,
+        torch.device("cpu"),
+        expected_year=2020,
+        tile_size=64,
+        tta_views=1,
+        tile_batch_size=4,
+        export_npz_path=out_npz,
+        means=means,
+        stds=stds,
+    )
+    assert np.isfinite(float(rep["micro_average_precision"]))
+    ens_rep = evaluate_ensemble_tiled128(
+        [(m1, 1.0), (m2, 1.2)],
+        loader,
+        torch.device("cpu"),
+        expected_year=2020,
+        tile_size=64,
+        tta_views=1,
+        tile_batch_size=4,
+        means=means,
+        stds=stds,
+    )
+    assert np.isfinite(float(ens_rep["micro_average_precision"]))
+    ds_mm.close()
