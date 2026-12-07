@@ -605,8 +605,36 @@ def evaluate_gofer_val(
         }
 
         n_cases = len(val_ds)
-        for start in range(0, n_cases, val_bs):
-            chunk = [val_ds[idx] for idx in range(start, min(n_cases, start + val_bs))]
+        indexed_items: list[tuple[int, dict[str, Any]]] = []
+        for idx in range(n_cases):
+            it = val_ds[idx]
+            h_i = int(it.get("orig_h", it["features"].shape[1]))
+            w_i = int(it.get("orig_w", it["features"].shape[2]))
+            indexed_items.append((h_i * w_i, it))
+        indexed_items.sort(key=lambda pair: pair[0])
+
+        chunks: list[list[dict[str, Any]]] = []
+        pos = 0
+        while pos < n_cases:
+            first_area, first_it = indexed_items[pos]
+            area_budget = max(val_bs * 160 * 160, first_area)
+            chunk: list[dict[str, Any]] = [first_it]
+            chunk_max_h = int(first_it["features"].shape[1])
+            chunk_max_w = int(first_it["features"].shape[2])
+            pos += 1
+            while pos < n_cases and len(chunk) < val_bs:
+                _, cand_it = indexed_items[pos]
+                cand_h = max(chunk_max_h, int(cand_it["features"].shape[1]))
+                cand_w = max(chunk_max_w, int(cand_it["features"].shape[2]))
+                if (len(chunk) + 1) * cand_h * cand_w > area_budget:
+                    break
+                chunk.append(cand_it)
+                chunk_max_h = cand_h
+                chunk_max_w = cand_w
+                pos += 1
+            chunks.append(chunk)
+
+        for chunk_idx, chunk in enumerate(chunks):
             bs = len(chunk)
             in_ch = int(chunk[0]["features"].shape[0])
             raw_max_h = max(int(it["features"].shape[1]) for it in chunk)
@@ -642,7 +670,7 @@ def evaluate_gofer_val(
                         c_v,
                         ca_v,
                         wind_xy=w_v,
-                        control_seed=1337 + start + op_idx,
+                        control_seed=1337 + chunk_idx + op_idx,
                     )
                     p_v = out["marginal_prob"].float()
                     if op_idx != 0:

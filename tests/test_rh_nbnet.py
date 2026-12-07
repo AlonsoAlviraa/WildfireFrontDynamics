@@ -143,3 +143,67 @@ def test_rh_nbnet_wind_advection_control_sensitivity_and_tta() -> None:
     ]
     tta_rep = evaluate_gofer_val(m_none, syn_val, torch.device("cpu"), val_batch_size=1, tta_views=4)
     assert all(np.isfinite(float(v)) for v in tta_rep["pooled_growth_iou"].values())
+
+
+def test_rh_nbnet_masked_hurdle_padding_invariance_and_dormant_vel_isolation() -> None:
+    torch.manual_seed(7)
+    model = RandersHurdleNBNet(RHNBNetSpec(in_channels=11, base_channels=16, eikonal_iters=8))
+    model.eval()
+    criterion = DecoupledRandersHurdleLoss()
+
+    x_small = torch.randn(1, 11, 32, 32)
+    cur_small = torch.zeros(1, 1, 32, 32)
+    cur_small[:, :, 14:18, 14:18] = 1.0
+    cand_small = torch.zeros(1, 1, 32, 32)
+    cand_small[:, :, 12:20, 12:20] = 1.0 - cur_small[:, :, 12:20, 12:20]
+
+    x_pad = torch.zeros(1, 11, 64, 64)
+    x_pad[:, :5] = 3.0
+    x_pad[:, :, :32, :32] = x_small
+    cur_pad = torch.zeros(1, 1, 64, 64)
+    cur_pad[:, :, :32, :32] = cur_small
+    cand_pad = torch.zeros(1, 1, 64, 64)
+    cand_pad[:, :, :32, :32] = cand_small
+
+    with torch.no_grad():
+        p_small = model(x_small, cur_small, cand_small)["p_active"]
+        p_pad = model(x_pad, cur_pad, cand_pad)["p_active"]
+    assert torch.isfinite(p_pad).all()
+    assert torch.allclose(p_small, p_pad, atol=2e-2)
+
+    model.train()
+    model.zero_grad()
+    w = torch.ones(1, 2, 32, 32) * 0.5
+    out_dorm = model(x_small, cur_small, cand_small, wind_xy=w)
+    losses_dorm = criterion(out_dorm, torch.zeros(1, 3, 32, 32), cand_small)
+    losses_dorm["total"].backward()
+
+    assert model.eikonal_param_head.weight.grad is not None
+    assert float(model.eikonal_param_head.weight.grad.abs().max()) == 0.0
+    assert model.vel_prior_scale.grad is None or float(model.vel_prior_scale.grad.abs().max()) == 0.0
+    assert all(p.grad is None or float(p.grad.abs().max()) == 0.0 for p in model.stem.parameters())
+    assert all(p.grad is None or float(p.grad.abs().max()) == 0.0 for p in model.bottleneck.parameters())
+
+    # Mixed tiny + huge scenes in evaluate_gofer_val must isolate budgets cleanly
+    syn_mixed = [
+        {
+            "features": x_pad[0],
+            "current": cur_pad[0],
+            "candidate": cand_pad[0],
+            "target_full": torch.zeros(3, 64, 64),
+            "wind_xy": torch.zeros(2, 64, 64),
+            "orig_h": 64,
+            "orig_w": 64,
+        },
+        {
+            "features": x_small[0],
+            "current": cur_small[0],
+            "candidate": cand_small[0],
+            "target_full": torch.zeros(3, 32, 32),
+            "wind_xy": torch.zeros(2, 32, 32),
+            "orig_h": 32,
+            "orig_w": 32,
+        },
+    ]
+    rep_mixed = evaluate_gofer_val(model, syn_mixed, torch.device("cpu"), val_batch_size=4, tta_views=1)
+    assert all(np.isfinite(float(v)) for v in rep_mixed["pooled_growth_iou"].values())

@@ -208,7 +208,7 @@ class RandersHurdleNBNet(nn.Module):
         cond_logits = (-tsdf / beta) + spot_res
         cond_prob = torch.sigmoid(cond_logits) * candidate_mask
 
-        # Couple spatial readiness from detached TSDF so dormant frames never leak gradients into (G, b)
+        # Couple spatial readiness and masked detached drift from active band so padding & dormant frames stay isolated
         neg_tsdf_nb = torch.where(
             candidate_mask > 0.5,
             -tsdf.detach(),
@@ -218,7 +218,9 @@ class RandersHurdleNBNet(nn.Module):
         mean_readiness = (neg_tsdf_nb * candidate_mask).sum(dim=(-2, -1)) / candidate_mask.sum(
             dim=(-2, -1)
         ).clamp_min(1.0)
-        b_pool = b.mean(dim=(-2, -1))
+        active_band = ((current_mask > 0.5) | (candidate_mask > 0.5)).to(dtype=b.dtype)
+        band_b = functional.adaptive_max_pool2d(active_band, b.shape[-2:])
+        b_pool = (b.detach() * band_b).sum(dim=(-2, -1)) / band_b.sum(dim=(-2, -1)).clamp_min(1.0)
         hurdle_logits = self.hurdle_mlp(torch.cat((b_pool, max_readiness, mean_readiness), dim=1))
         p_active = torch.sigmoid(hurdle_logits)
         marginal_prob = p_active.unsqueeze(-1).unsqueeze(-1) * cond_prob
@@ -274,6 +276,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
         w_tsdf: float = 0.25,
         w_lovasz: float = 0.25,
         w_marginal_bce: float = 0.65,
+        hurdle_pos_weight: float = 1.4,
     ) -> None:
         super().__init__()
         self.tversky_alpha = tversky_alpha
@@ -284,6 +287,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
         self.w_tsdf = w_tsdf
         self.w_lovasz = w_lovasz
         self.w_marginal_bce = w_marginal_bce
+        self.hurdle_pos_weight = float(hurdle_pos_weight)
 
     def forward(
         self,
@@ -311,9 +315,14 @@ class DecoupledRandersHurdleLoss(nn.Module):
         is_active = area_per_horizon > 0.0  # [B, K]
         is_active_f = is_active.to(dtype=hurdle_logits.dtype)
 
-        # 1. Focal loss on origin-horizon reactivation gate
+        # 1. Focal loss on origin-horizon reactivation gate (pos-weighted to prevent zero collapse)
+        pos_w = torch.tensor(
+            self.hurdle_pos_weight,
+            device=hurdle_logits.device,
+            dtype=hurdle_logits.dtype,
+        )
         h_bce = functional.binary_cross_entropy_with_logits(
-            hurdle_logits, is_active_f, reduction="none"
+            hurdle_logits, is_active_f, reduction="none", pos_weight=pos_w
         )
         pt = torch.where(is_active, p_active, 1.0 - p_active)
         hurdle_loss_map = ((1.0 - pt).pow(2.0)) * h_bce
