@@ -15,6 +15,7 @@ by coupling:
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 import torch
@@ -55,6 +56,18 @@ class RHNBNetSpec:
     hurdle_dropout: float = 0.20
     bottleneck_dropout: float = 0.10
     control_mode: ControlMode = "none"
+    weather_horizon_dim: int = 0
+    physics_feature_channels: tuple[int, ...] = ()
+
+
+def _rotate_vector_b1(vec: torch.Tensor, seed: int) -> torch.Tensor:
+    """Deterministically rotate a spatially constant [1, 2, H, W] vector field."""
+    theta = ((int(seed) % 240) + 60) * (math.pi / 180.0)
+    c_t = math.cos(theta)
+    s_t = math.sin(theta)
+    vx = vec[:, 0:1]
+    vy = vec[:, 1:2]
+    return torch.cat((c_t * vx - s_t * vy, s_t * vx + c_t * vy), dim=1)
 
 
 class _ConvBlock(nn.Module):
@@ -96,6 +109,7 @@ class RandersHurdleNBNet(nn.Module):
         # 5 channels -> (l00, l10, l11, ux, uy)
         self.eikonal_param_head = nn.Conv2d(c, 5, kernel_size=1)
         self.vel_prior_scale = nn.Parameter(torch.tensor(0.35))
+        self.slope_prior_scale = nn.Parameter(torch.tensor(0.0))
         self.eikonal = DifferentiableRandersEikonal(
             dx=spec.eikonal_dx,
             t_max=spec.eikonal_t_max,
@@ -110,13 +124,23 @@ class RandersHurdleNBNet(nn.Module):
         if self.spot_head.bias is not None:
             nn.init.zeros_(self.spot_head.bias)
 
-        # Reactivation hurdle gate p_act(dt) conditioned on pooled bottleneck + narrowband TSDF readiness
+        # Reactivation hurdle gate p_act(dt) conditioned on pooled bottleneck + narrowband TSDF + weather
+        wh_dim = num_h * max(0, int(spec.weather_horizon_dim))
         self.hurdle_mlp = nn.Sequential(
-            nn.Linear(c * 4 + num_h * 2, 64),
+            nn.Linear(c * 4 + num_h * 2 + wh_dim, 64),
             nn.SiLU(inplace=True),
             nn.Dropout(spec.hurdle_dropout),
             nn.Linear(64, num_h),
         )
+
+    def _apply_vector_control(self, vec: torch.Tensor, *, seed: int) -> torch.Tensor:
+        if self.spec.control_mode == "none":
+            return vec
+        if self.spec.control_mode == "shuffled" and vec.shape[0] == 1 and vec.ndim == 4:
+            span = (vec.amax(dim=(-2, -1)) - vec.amin(dim=(-2, -1))).max()
+            if bool((span < 1e-6).item()):
+                return _rotate_vector_b1(vec, seed)
+        return apply_physics_control(vec, self.spec.control_mode, seed=seed)
 
     def _derive_dir_vectors(
         self,
@@ -129,8 +153,10 @@ class RandersHurdleNBNet(nn.Module):
         device, dtype = features.device, features.dtype
         if wind_xy is None:
             # Fall back to outward perimeter normal (channels 5, 6 in hourly_front.FEATURES)
-            w_xy = features[:, 5:7] if features.shape[1] >= 7 else torch.zeros(
-                (batch, 2, height, width), device=device, dtype=dtype
+            w_xy = (
+                features[:, 5:7]
+                if features.shape[1] >= 7
+                else torch.zeros((batch, 2, height, width), device=device, dtype=dtype)
             )
         else:
             w_xy = wind_xy
@@ -138,8 +164,8 @@ class RandersHurdleNBNet(nn.Module):
             s_xy = torch.zeros((batch, 2, height, width), device=device, dtype=dtype)
         else:
             s_xy = slope_xy
-        w_xy = apply_physics_control(w_xy, self.spec.control_mode, seed=seed)
-        s_xy = apply_physics_control(s_xy, self.spec.control_mode, seed=seed + 17)
+        w_xy = self._apply_vector_control(w_xy, seed=seed)
+        s_xy = self._apply_vector_control(s_xy, seed=seed + 17)
         return w_xy, s_xy
 
     def forward(
@@ -150,6 +176,7 @@ class RandersHurdleNBNet(nn.Module):
         *,
         wind_xy: torch.Tensor | None = None,
         slope_xy: torch.Tensor | None = None,
+        weather_horizon: torch.Tensor | None = None,
         horizons: tuple[float, ...] | list[float] | None = None,
         control_seed: int = 1337,
     ) -> dict[str, torch.Tensor]:
@@ -168,7 +195,15 @@ class RandersHurdleNBNet(nn.Module):
         w_xy, s_xy = self._derive_dir_vectors(features, wind_xy, slope_xy, control_seed)
 
         feat_in = features
-        if self.spec.control_mode != "none" and features.shape[1] >= 7:
+        if self.spec.physics_feature_channels:
+            if self.spec.control_mode != "none":
+                phys_idx = [i for i in self.spec.physics_feature_channels if 0 <= i < features.shape[1]]
+                if phys_idx:
+                    feat_in = features.clone()
+                    feat_in[:, phys_idx] = apply_physics_control(
+                        feat_in[:, phys_idx], self.spec.control_mode, seed=control_seed + 43
+                    )
+        elif self.spec.control_mode != "none" and features.shape[1] >= 7:
             feat_in = features.clone()
             feat_in[:, 5:7] = apply_physics_control(
                 feat_in[:, 5:7], self.spec.control_mode, seed=control_seed + 43
@@ -190,14 +225,17 @@ class RandersHurdleNBNet(nn.Module):
         d1 = self.up1(torch.cat((u1, e1), dim=1))
 
         raw_eik = self.eikonal_param_head(d1)
-        # Apply control_mode to directional drift channels (3, 4) when testing physics controls
-        if self.spec.control_mode != "none":
+        if not self.spec.physics_feature_channels and self.spec.control_mode != "none":
             ctrl_drift = apply_physics_control(
                 raw_eik[:, 3:5], self.spec.control_mode, seed=control_seed + 31
             )
         else:
             ctrl_drift = raw_eik[:, 3:5]
-        drift = ctrl_drift + self.vel_prior_scale.clamp(0.0, 2.0) * w_xy
+        drift = (
+            ctrl_drift
+            + self.vel_prior_scale.clamp(0.0, 2.0) * w_xy
+            + self.slope_prior_scale.clamp(-0.5, 2.0) * s_xy
+        )
         raw_eik = torch.cat((raw_eik[:, :3], drift), dim=1)
 
         arrival_time, g_tensor, b_vec = self.eikonal(raw_eik, current_mask)
@@ -221,7 +259,24 @@ class RandersHurdleNBNet(nn.Module):
         active_band = ((current_mask > 0.5) | (candidate_mask > 0.5)).to(dtype=b.dtype)
         band_b = functional.adaptive_max_pool2d(active_band, b.shape[-2:])
         b_pool = (b.detach() * band_b).sum(dim=(-2, -1)) / band_b.sum(dim=(-2, -1)).clamp_min(1.0)
-        hurdle_logits = self.hurdle_mlp(torch.cat((b_pool, max_readiness, mean_readiness), dim=1))
+        hurdle_parts = [b_pool, max_readiness, mean_readiness]
+        if self.spec.weather_horizon_dim > 0:
+            exp_wh = len(h_tuple) * int(self.spec.weather_horizon_dim)
+            if weather_horizon is None:
+                wh = torch.zeros((features.shape[0], exp_wh), device=b.device, dtype=b.dtype)
+            else:
+                wh = weather_horizon.reshape(features.shape[0], -1).to(device=b.device, dtype=b.dtype)
+                if wh.shape[1] != exp_wh:
+                    raise ValueError(f"Expected weather_horizon flattened dim {exp_wh}, got {wh.shape[1]}")
+            if self.spec.control_mode == "constant":
+                wh = apply_physics_control(wh, "constant", seed=control_seed + 53)
+            elif self.spec.control_mode == "shuffled":
+                if wh.shape[0] > 1:
+                    wh = apply_physics_control(wh, "shuffled", seed=control_seed + 53)
+                else:
+                    wh = torch.zeros_like(wh)
+            hurdle_parts.append(wh)
+        hurdle_logits = self.hurdle_mlp(torch.cat(hurdle_parts, dim=1))
         p_active = torch.sigmoid(hurdle_logits)
         marginal_prob = p_active.unsqueeze(-1).unsqueeze(-1) * cond_prob
 

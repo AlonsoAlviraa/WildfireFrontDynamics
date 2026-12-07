@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 import torch
 
 from scripts.train_track1_rh_nbnet import (
+    ENRICHED_IN_CHANNELS,
+    ENRICHED_PHYSICS_CHANNELS,
     GOFER_SEALED_TEST_FIRES,
+    WEATHER_HORIZON_DIM,
+    GOFERHourlyDataset,
+    _apply_d4_vec_tensor,
     _pad_or_crop_case,
     assert_hourly_split_sealed,
     build_track1_model,
@@ -207,3 +214,161 @@ def test_rh_nbnet_masked_hurdle_padding_invariance_and_dormant_vel_isolation() -
     ]
     rep_mixed = evaluate_gofer_val(model, syn_mixed, torch.device("cpu"), val_batch_size=4, tta_views=1)
     assert all(np.isfinite(float(v)) for v in rep_mixed["pooled_growth_iou"].values())
+
+
+def test_rh_nbnet_enriched_25ch_dormant_and_real_physics_controls() -> None:
+    torch.manual_seed(11)
+    spec_kw = {
+        "arch": "rh_nbnet",
+        "in_channels": ENRICHED_IN_CHANNELS,
+        "base_channels": 16,
+        "eikonal_iters": 8,
+        "weather_horizon_dim": WEATHER_HORIZON_DIM,
+        "physics_feature_channels": ENRICHED_PHYSICS_CHANNELS,
+    }
+    m_none = build_track1_model(control_mode="none", **spec_kw)
+    m_const = build_track1_model(control_mode="constant", **spec_kw)
+    m_shuf = build_track1_model(control_mode="shuffled", **spec_kw)
+    m_const.load_state_dict(m_none.state_dict())
+    m_shuf.load_state_dict(m_none.state_dict())
+
+    criterion = DecoupledRandersHurdleLoss()
+    x = torch.randn(1, ENRICHED_IN_CHANNELS, 24, 24)
+    cur = torch.zeros(1, 1, 24, 24)
+    cur[:, :, 10:14, 10:14] = 1.0
+    cand = torch.ones(1, 1, 24, 24) - cur
+    # Spatially constant HRRR wind at B=1 + SRTM slope + per-horizon weather
+    w = torch.zeros(1, 2, 24, 24)
+    w[:, 0] = 1.5
+    w[:, 1] = -0.75
+    s = torch.randn(1, 2, 24, 24) * 0.4
+    wh = torch.randn(1, 3, WEATHER_HORIZON_DIM)
+
+    # 1. Dormant frame MUST zero-isolate Eikonal, wind scale, and slope scale gradients
+    m_none.train()
+    m_none.zero_grad()
+    out_dorm = m_none(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)
+    criterion(out_dorm, torch.zeros(1, 3, 24, 24), cand)["total"].backward()
+    assert m_none.eikonal_param_head.weight.grad is not None
+    assert float(m_none.eikonal_param_head.weight.grad.abs().max()) == 0.0
+    assert m_none.vel_prior_scale.grad is None or float(m_none.vel_prior_scale.grad.abs()) == 0.0
+    assert m_none.slope_prior_scale.grad is None or float(m_none.slope_prior_scale.grad.abs()) == 0.0
+    assert m_none.hurdle_mlp[0].weight.grad is not None
+    assert float(m_none.hurdle_mlp[0].weight.grad.abs().max()) > 0.0
+
+    # 2. Active frame trains Eikonal, wind prior scale, and slope prior scale
+    m_none.zero_grad()
+    out_act = m_none(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)
+    tgt_act = torch.zeros(1, 3, 24, 24)
+    tgt_act[:, 0, 8:16, 8:16] = 1.0
+    tgt_act[:, 1, 7:17, 7:17] = 1.0
+    tgt_act[:, 2, 6:18, 6:18] = 1.0
+    criterion(out_act, torch.clamp(tgt_act - cur, min=0.0, max=1.0), cand)["total"].backward()
+    assert float(m_none.eikonal_param_head.weight.grad.abs().max()) > 0.0
+    assert m_none.vel_prior_scale.grad is not None and float(m_none.vel_prior_scale.grad.abs()) > 0.0
+    assert m_none.slope_prior_scale.grad is not None and float(m_none.slope_prior_scale.grad.abs()) > 0.0
+
+    # 3. At B=1 with spatially constant HRRR wind, none differs from BOTH constant and shuffled
+    m_none.eval()
+    m_const.eval()
+    m_shuf.eval()
+    with torch.no_grad():
+        p_n = m_none(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)["marginal_prob"]
+        p_c = m_const(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)["marginal_prob"]
+        p_s = m_shuf(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)["marginal_prob"]
+    assert not torch.allclose(p_n, p_c, atol=1e-5)
+    assert not torch.allclose(p_n, p_s, atol=1e-5)
+
+    # 4. Geometry-only channels [0:11] are NOT ablated when environmental channels/vectors are zeroed
+    x_geom = torch.zeros_like(x)
+    x_geom[:, :11] = x[:, :11]
+    z_vec = torch.zeros_like(w)
+    z_wh = torch.zeros_like(wh)
+    with torch.no_grad():
+        pg_n = m_none(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
+        pg_c = m_const(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
+        pg_s = m_shuf(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
+    assert torch.allclose(pg_n, pg_c, atol=1e-6)
+    assert torch.allclose(pg_n, pg_s, atol=1e-6)
+
+
+def test_d4_three_vector_pairs_equivariance() -> None:
+    torch.manual_seed(5)
+    feats = torch.randn(25, 16, 16)
+    wind = feats[11:13].clone()
+    slope = feats[19:21].clone()
+    for op_idx in range(8):
+        f_op = _apply_d4_vec_tensor(feats, ((5, 6), (11, 12), (19, 20)), op_idx)
+        w_op = _apply_d4_vec_tensor(wind, ((0, 1),), op_idx)
+        s_op = _apply_d4_vec_tensor(slope, ((0, 1),), op_idx)
+        assert torch.allclose(f_op[11:13], w_op, atol=1e-6)
+        assert torch.allclose(f_op[19:21], s_op, atol=1e-6)
+        mag_before = torch.hypot(wind[0], wind[1]).sum()
+        mag_after = torch.hypot(w_op[0], w_op[1]).sum()
+        assert torch.allclose(mag_before, mag_after, atol=1e-4)
+
+
+def test_gofer_enriched_dataset_and_eval_tta_train_only_stats(tmp_path: Path) -> None:
+    import json
+
+    (tmp_path / "cases" / "train").mkdir(parents=True)
+    (tmp_path / "cases" / "val").mkdir(parents=True)
+    cov_root = tmp_path / "covariates_v1"
+    (cov_root / "train").mkdir(parents=True)
+    (cov_root / "val").mkdir(parents=True)
+
+    rows = []
+    specs = [("train", "2019_Kincade", "c0", 1), ("train", "2020_Glass", "c1", 2), ("val", "2021_Dixie", "v0", 3)]
+    for split, event, cid, seed_i in specs:
+        hist = np.zeros((3, 24, 24), dtype=np.uint8)
+        hist[0, 10:12, 10:12] = 1
+        hist[1, 9:13, 9:13] = 1
+        hist[2, 8:14, 8:14] = 1
+        tgts = np.repeat(hist[2:3], 3, axis=0)
+        if seed_i % 2 == 1:
+            tgts[:, 7:15, 7:15] = 1
+        rel_case = f"cases/{split}/{cid}.npz"
+        np.savez_compressed(tmp_path / rel_case, history=hist, targets=tgts, solar_hour=13.5)
+        np.savez_compressed(
+            cov_root / split / f"{cid}.npz",
+            terrain=np.full((2, 24, 24), 0.5 * seed_i, dtype=np.float16),
+            upslope_xy=np.full((2, 24, 24), 0.1 * seed_i, dtype=np.float16),
+            fuel=np.full((5, 24, 24), 0.8, dtype=np.float16),
+            weather_3x5=np.array([[3.0 * seed_i, -1.5, 25.0 + seed_i, 30.0, 2.2]] * 3, dtype=np.float32),
+            hrrr_valid=np.uint8(1),
+        )
+        rows.append({"id": cid, "event": event, "split": split, "path": rel_case, "shape": [24, 24]})
+
+    (tmp_path / "DATASET.json").write_text(json.dumps({"cases": rows}), encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        GOFERHourlyDataset(tmp_path, split="val", covariates_dir=cov_root, cov_stats=None)
+
+    train_ds = GOFERHourlyDataset(
+        tmp_path, split="train", crop_size=16, augment_d4=True, seed=0, covariates_dir=cov_root
+    )
+    val_ds = GOFERHourlyDataset(
+        tmp_path,
+        split="val",
+        crop_size=None,
+        augment_d4=False,
+        seed=1,
+        covariates_dir=cov_root,
+        cov_stats=train_ds.cov_stats,
+    )
+    assert train_ds.cov_stats is not None
+    assert val_ds.cov_stats == train_ds.cov_stats
+    assert train_ds[0]["features"].shape == (ENRICHED_IN_CHANNELS, 16, 16)
+    assert val_ds[0]["features"].shape == (ENRICHED_IN_CHANNELS, 24, 24)
+    assert val_ds[0]["weather_horizon"].shape == (3, WEATHER_HORIZON_DIM)
+
+    model = build_track1_model(
+        "rh_nbnet",
+        in_channels=ENRICHED_IN_CHANNELS,
+        base_channels=16,
+        eikonal_iters=8,
+        weather_horizon_dim=WEATHER_HORIZON_DIM,
+        physics_feature_channels=ENRICHED_PHYSICS_CHANNELS,
+    )
+    rep = evaluate_gofer_val(model, val_ds, torch.device("cpu"), val_batch_size=2, tta_views=4)
+    assert all(np.isfinite(float(v)) for v in rep["pooled_growth_iou"].values())

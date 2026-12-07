@@ -216,6 +216,76 @@ def _pad_or_crop_case(
     )
 
 
+ENRICHED_IN_CHANNELS = 25
+ENRICHED_PHYSICS_CHANNELS: tuple[int, ...] = tuple(range(11, 25))
+WEATHER_HORIZON_DIM = 4
+
+
+def _apply_d4_vec_tensor(
+    x: torch.Tensor,
+    vec_pairs: tuple[tuple[int, int], ...],
+    op_idx: int,
+) -> torch.Tensor:
+    """Apply D4 dihedral symmetry to [C, H, W] or [B, C, H, W] with (vx, vy) image-space pairs."""
+    if op_idx == 0:
+        return x
+    is_3d = x.ndim == 3
+    work = x.unsqueeze(0).clone() if is_3d else x.clone()
+    active_pairs = tuple((ix, iy) for ix, iy in vec_pairs if max(ix, iy) < work.shape[1])
+    for _, iy in active_pairs:
+        work[:, iy] = -work[:, iy]
+    work = transform_sincos_channels_d4(work, active_pairs, op_idx)
+    for _, iy in active_pairs:
+        work[:, iy] = -work[:, iy]
+    return work.squeeze(0) if is_3d else work
+
+
+def _compute_gofer_cov_stats(
+    cov_items: Sequence[tuple[np.ndarray, np.ndarray, np.ndarray, bool]],
+) -> dict[str, float]:
+    """Compute strictly TRAIN-split normalization stats for HRRR + SRTM covariates."""
+    winds: list[float] = []
+    tmps: list[float] = []
+    rhs: list[float] = []
+    vpds: list[float] = []
+    elevs: list[np.ndarray] = []
+    slopes: list[np.ndarray] = []
+    ups_sq: list[np.ndarray] = []
+    for terrain, upslope, w_3x5, w_valid in cov_items:
+        elevs.append(terrain[0].reshape(-1))
+        slopes.append(terrain[1].reshape(-1))
+        ups_sq.append((upslope[0] * upslope[0] + upslope[1] * upslope[1]).reshape(-1))
+        if w_valid:
+            ws = np.hypot(w_3x5[:, 0], w_3x5[:, 1])
+            winds.extend(float(v) for v in ws)
+            tmps.extend(float(v) for v in w_3x5[:, 2])
+            rhs.extend(float(v) for v in w_3x5[:, 3])
+            vpds.extend(float(v) for v in w_3x5[:, 4])
+
+    elev_all = np.concatenate(elevs) if elevs else np.zeros((1,), dtype=np.float32)
+    slope_all = np.concatenate(slopes) if slopes else np.zeros((1,), dtype=np.float32)
+    ups_all = np.concatenate(ups_sq) if ups_sq else np.zeros((1,), dtype=np.float32)
+    wind_arr = np.asarray(winds, dtype=np.float32) if winds else np.zeros((1,), dtype=np.float32)
+    tmp_arr = np.asarray(tmps, dtype=np.float32) if tmps else np.zeros((1,), dtype=np.float32)
+    rh_arr = np.asarray(rhs, dtype=np.float32) if rhs else np.full((1,), 50.0, dtype=np.float32)
+    vpd_arr = np.asarray(vpds, dtype=np.float32) if vpds else np.zeros((1,), dtype=np.float32)
+
+    return {
+        "wind_scale": max(1.0, float(np.sqrt(np.mean(wind_arr * wind_arr)))) if winds else 5.0,
+        "slope_scale": max(0.05, float(np.sqrt(np.mean(ups_all)))),
+        "tmp_mean": float(np.mean(tmp_arr)),
+        "tmp_std": max(1.0, float(np.std(tmp_arr))),
+        "rh_mean": float(np.mean(rh_arr)),
+        "rh_std": max(5.0, float(np.std(rh_arr))),
+        "vpd_mean": float(np.mean(vpd_arr)),
+        "vpd_std": max(0.1, float(np.std(vpd_arr))),
+        "elev_mean": float(np.mean(elev_all)),
+        "elev_std": max(0.05, float(np.std(elev_all))),
+        "slope_mean": float(np.mean(slope_all)),
+        "slope_std": max(0.01, float(np.std(slope_all))),
+    }
+
+
 class GOFERHourlyDataset(Dataset[dict[str, Any]]):
     """Cached causal loader for GOFER `outputs/hourly_v1/` cases (TRAIN or VAL only)."""
 
@@ -228,9 +298,13 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
         crop_size: int | None = 96,
         augment_d4: bool = False,
         seed: int = 42,
+        covariates_dir: Path | None = None,
+        cov_stats: dict[str, float] | None = None,
     ) -> None:
         if split not in {"train", "val"}:
             raise ValueError(f"GOFERHourlyDataset permits ONLY 'train' or 'val', got {split!r}")
+        if covariates_dir is not None and split != "train" and cov_stats is None:
+            raise ValueError("VAL split MUST receive TRAIN-only cov_stats when covariates_dir is set")
         manifest_path = dataset_root / "DATASET.json"
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
         rows = [r for r in payload.get("cases", []) if r.get("split") == split]
@@ -252,8 +326,14 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
         self.crop_size = crop_size
         self.augment_d4 = augment_d4
         self.rng = np.random.default_rng(seed)
-        self._cache: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        self.covariates_dir = covariates_dir
+
+        base_items: list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = []
+        raw_covs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]] = []
         for row in self.rows:
+            cid = str(row["id"])
             with np.load(self.dataset_root / str(row["path"]), allow_pickle=False) as arr:
                 history = arr["history"]
                 targets = arr["targets"].astype(np.uint8)
@@ -262,24 +342,119 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             feat = np.transpose(base, (2, 0, 1)).astype(np.float32)  # [11, H, W]
             # Robust normalization on distance channels (first 5 km channels)
             feat[:5] = np.clip(feat[:5] / 10.0, -3.0, 3.0)
-            # 100% causal observed hourly spread-velocity field (vx, vy) from t-1 -> t perimeter growth
+            # 100% causal observed hourly spread-velocity proxy from t-1 -> t perimeter growth
             recent_disp = np.clip(base[:, :, 3], 0.0, 5.0)
             vx = uniform_filter(recent_disp * base[:, :, 5], size=7)
             vy = uniform_filter(recent_disp * base[:, :, 6], size=7)
-            wind_xy = np.clip(np.stack((vx, vy), axis=0), -2.0, 2.0).astype(np.float16)
+            wind_proxy = np.clip(np.stack((vx, vy), axis=0), -2.0, 2.0).astype(np.float16)
             current = (history[-1] > 0).astype(np.uint8)
             cand_u8 = candidate.astype(np.uint8)
             tsdfs = np.stack([_mask_to_tsdf(targets[h] > 0.5) for h in range(targets.shape[0])], axis=0)
-            self._cache.append(
-                (feat.astype(np.float16), current, cand_u8, targets, tsdfs.astype(np.float16), wind_xy)
+            base_items.append(
+                (feat.astype(np.float16), current, cand_u8, targets, tsdfs.astype(np.float16), wind_proxy)
             )
+            if self.covariates_dir is not None:
+                cov_path = self.covariates_dir / split / f"{cid}.npz"
+                if not cov_path.is_file():
+                    raise FileNotFoundError(f"Missing enriched covariate file {cov_path}")
+                with np.load(cov_path, allow_pickle=False) as carr:
+                    terrain = carr["terrain"].astype(np.float32)
+                    upslope = carr["upslope_xy"].astype(np.float32)
+                    fuel4 = carr["fuel"][:4].astype(np.float32)
+                    w_3x5 = carr["weather_3x5"].astype(np.float32)
+                    w_valid = bool(int(np.asarray(carr["hrrr_valid"]).item()) > 0)
+                if terrain.shape[-2:] != feat.shape[-2:]:
+                    raise ValueError(
+                        f"Covariate shape mismatch for {cid}: terrain={terrain.shape} vs feat={feat.shape}"
+                    )
+                raw_covs.append((terrain, upslope, fuel4, w_3x5, w_valid))
+
+        self.cov_stats: dict[str, float] | None = None
+        self._cache: list[tuple[Any, ...]] = []
+        if self.covariates_dir is None:
+            for item in base_items:
+                self._cache.append(item)
+        else:
+            stats = (
+                _compute_gofer_cov_stats([(t, u, w, v) for t, u, _, w, v in raw_covs])
+                if cov_stats is None
+                else dict(cov_stats)
+            )
+            self.cov_stats = stats
+            for (feat11, current, cand_u8, targets, tsdfs, _), (
+                terrain,
+                upslope,
+                fuel4,
+                w_3x5,
+                w_valid,
+            ) in zip(base_items, raw_covs, strict=True):
+                h_dim, w_dim = feat11.shape[-2:]
+                w1_vec = np.zeros((2, h_dim, w_dim), dtype=np.float32)
+                w1_scal = np.zeros((3, h_dim, w_dim), dtype=np.float32)
+                wh_mat = np.zeros((3, WEATHER_HORIZON_DIM), dtype=np.float32)
+                if w_valid:
+                    w1_vec[0] = np.clip(w_3x5[0, 0] / stats["wind_scale"], -3.0, 3.0)
+                    w1_vec[1] = np.clip(w_3x5[0, 1] / stats["wind_scale"], -3.0, 3.0)
+                    w1_scal[0] = np.clip((w_3x5[0, 2] - stats["tmp_mean"]) / stats["tmp_std"], -4.0, 4.0)
+                    w1_scal[1] = np.clip((w_3x5[0, 3] - stats["rh_mean"]) / stats["rh_std"], -4.0, 4.0)
+                    w1_scal[2] = np.clip((w_3x5[0, 4] - stats["vpd_mean"]) / stats["vpd_std"], -4.0, 4.0)
+                    for h_i in range(3):
+                        wh_mat[h_i, 0] = float(
+                            np.clip(np.hypot(w_3x5[h_i, 0], w_3x5[h_i, 1]) / stats["wind_scale"], 0.0, 4.0)
+                        )
+                        wh_mat[h_i, 1] = float(
+                            np.clip((w_3x5[h_i, 2] - stats["tmp_mean"]) / stats["tmp_std"], -4.0, 4.0)
+                        )
+                        wh_mat[h_i, 2] = float(
+                            np.clip((w_3x5[h_i, 3] - stats["rh_mean"]) / stats["rh_std"], -4.0, 4.0)
+                        )
+                        wh_mat[h_i, 3] = float(
+                            np.clip((w_3x5[h_i, 4] - stats["vpd_mean"]) / stats["vpd_std"], -4.0, 4.0)
+                        )
+                valid_map = np.full((1, h_dim, w_dim), 1.0 if w_valid else 0.0, dtype=np.float32)
+                elev_z = np.clip((terrain[0] - stats["elev_mean"]) / stats["elev_std"], -4.0, 4.0)
+                slope_z = np.clip((terrain[1] - stats["slope_mean"]) / stats["slope_std"], -4.0, 4.0)
+                ups_norm = np.clip(upslope / stats["slope_scale"], -3.0, 3.0)
+                fuel_c = np.clip(fuel4, 0.0, 1.0)
+                feat25 = np.concatenate(
+                    (
+                        feat11.astype(np.float32),
+                        w1_vec,
+                        w1_scal,
+                        valid_map,
+                        np.stack((elev_z, slope_z), axis=0),
+                        ups_norm,
+                        fuel_c,
+                    ),
+                    axis=0,
+                )
+                self._cache.append(
+                    (
+                        feat25.astype(np.float16),
+                        current,
+                        cand_u8,
+                        targets,
+                        tsdfs,
+                        w1_vec.astype(np.float16),
+                        ups_norm.astype(np.float16),
+                        wh_mat.astype(np.float32),
+                    )
+                )
 
     def __len__(self) -> int:
         return len(self.rows)
 
     def __getitem__(self, index: int) -> dict[str, Any]:
-        feat_h, cur_u, cand_u, tgt_u, tsdf_h, wind_h = self._cache[index]
-        feat, current, cand, targets, tsdfs, orig_hw, (wind_p,) = _pad_or_crop_case(
+        entry = self._cache[index]
+        has_cov = len(entry) == 8
+        if has_cov:
+            feat_h, cur_u, cand_u, tgt_u, tsdf_h, wind_h, slope_h, wh_mat = entry
+            extras_in: tuple[np.ndarray, ...] = (wind_h.astype(np.float32), slope_h.astype(np.float32))
+        else:
+            feat_h, cur_u, cand_u, tgt_u, tsdf_h, wind_h = entry
+            wh_mat = None
+            extras_in = (wind_h.astype(np.float32),)
+        feat, current, cand, targets, tsdfs, orig_hw, extras_out = _pad_or_crop_case(
             feat_h.astype(np.float32),
             cur_u.astype(np.float32),
             cand_u.astype(np.float32),
@@ -287,38 +462,32 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             tsdf_h.astype(np.float32),
             crop_size=self.crop_size,
             rng=self.rng if self.crop_size is not None else None,
-            extra_fields=(wind_h.astype(np.float32),),
+            extra_fields=extras_in,
         )
         feat_t = torch.from_numpy(feat.copy())
         cur_t = torch.from_numpy(current.copy()).unsqueeze(0)
         cand_t = torch.from_numpy(cand.copy()).unsqueeze(0)
         tgt_t = torch.from_numpy(targets.copy())
         tsdf_t = torch.from_numpy(tsdfs.copy())
-        wind_t = torch.from_numpy(wind_p.copy())
+        wind_t = torch.from_numpy(extras_out[0].copy())
+        slope_t = torch.from_numpy(extras_out[1].copy()) if has_cov else None
 
         if self.augment_d4:
             op_idx = int(self.rng.integers(0, 8))
-            # Stack masks with features so spatial symmetry applies uniformly;
-            # rotate wind/normal proxy (5, 6) + solar/aspect manually where signed:
-            # outward_normal_x (5) & outward_normal_y (6) follow (nx, ny) in image coords.
-            # Notice transform_sincos_channels_d4 handles (vx=sin, vy=-cos), so encode (-ny) temporarily.
-            work = feat_t.unsqueeze(0).clone()
-            work[:, 6] = -work[:, 6]
-            work = transform_sincos_channels_d4(work, ((5, 6),), op_idx)
-            work[:, 6] = -work[:, 6]
-            feat_t = work.squeeze(0)
-            w_work = wind_t.unsqueeze(0).clone()
-            w_work[:, 1] = -w_work[:, 1]
-            w_work = transform_sincos_channels_d4(w_work, ((0, 1),), op_idx)
-            w_work[:, 1] = -w_work[:, 1]
-            wind_t = w_work.squeeze(0)
+            feat_pairs: tuple[tuple[int, int], ...] = (
+                ((5, 6), (11, 12), (19, 20)) if feat_t.shape[0] >= 21 else ((5, 6),)
+            )
+            feat_t = _apply_d4_vec_tensor(feat_t, feat_pairs, op_idx)
+            wind_t = _apply_d4_vec_tensor(wind_t, ((0, 1),), op_idx)
+            if slope_t is not None:
+                slope_t = _apply_d4_vec_tensor(slope_t, ((0, 1),), op_idx)
             cur_t = transform_sincos_channels_d4(cur_t.unsqueeze(0), (), op_idx).squeeze(0)
             cand_t = transform_sincos_channels_d4(cand_t.unsqueeze(0), (), op_idx).squeeze(0)
             tgt_t = transform_sincos_channels_d4(tgt_t.unsqueeze(0), (), op_idx).squeeze(0)
             tsdf_t = transform_sincos_channels_d4(tsdf_t.unsqueeze(0), (), op_idx).squeeze(0)
 
         growth = torch.clamp(tgt_t - cur_t, min=0.0, max=1.0)
-        return {
+        out_item: dict[str, Any] = {
             "features": feat_t,
             "current": cur_t,
             "candidate": cand_t,
@@ -330,6 +499,10 @@ class GOFERHourlyDataset(Dataset[dict[str, Any]]):
             "orig_w": orig_hw[1],
             "case_id": str(self.rows[index]["id"]),
         }
+        if slope_t is not None and wh_mat is not None:
+            out_item["slope_xy"] = slope_t
+            out_item["weather_horizon"] = torch.from_numpy(wh_mat.copy())
+        return out_item
 
 
 def _align_raster_stack(
@@ -438,7 +611,8 @@ class PyroStackSubDailyDataset(Dataset[dict[str, Any]]):
             )[0]
             a_rad = np.deg2rad(aspect)
             s_scale = np.clip(slope / 45.0, 0.0, 2.0)
-            slope_xy = np.stack((np.sin(a_rad) * s_scale, -np.cos(a_rad) * s_scale), axis=0).astype(
+            # aspect is downslope azimuth (0=N/up); upslope is (-sin, +cos) in image coords (+x=E, +y=S)
+            slope_xy = np.stack((-np.sin(a_rad) * s_scale, np.cos(a_rad) * s_scale), axis=0).astype(
                 np.float16
             )
 
@@ -452,7 +626,8 @@ class PyroStackSubDailyDataset(Dataset[dict[str, Any]]):
                 wd_t = wd_all[_causal_band_index(wd_all.shape[0], t_idx, n_farea)]
                 w_rad = np.deg2rad(wd_t)
                 w_scale = np.clip(ws_t / 25.0, 0.0, 2.0)
-                wind_xy_t = np.stack((np.sin(w_rad) * w_scale, -np.cos(w_rad) * w_scale), axis=0).astype(
+                # wd is meteorological FROM azimuth; blowing TO is (-sin, +cos) in image coords
+                wind_xy_t = np.stack((-np.sin(w_rad) * w_scale, np.cos(w_rad) * w_scale), axis=0).astype(
                     np.float16
                 )
 
@@ -518,6 +693,8 @@ def build_track1_model(
     base_channels: int = 24,
     eikonal_iters: int = 24,
     control_mode: ControlMode = "none",
+    weather_horizon_dim: int = 0,
+    physics_feature_channels: tuple[int, ...] = (),
 ) -> torch.nn.Module:
     if arch == "rh_nbnet":
         return RandersHurdleNBNet(
@@ -526,6 +703,8 @@ def build_track1_model(
                 base_channels=base_channels,
                 eikonal_iters=eikonal_iters,
                 control_mode=control_mode,
+                weather_horizon_dim=weather_horizon_dim,
+                physics_feature_channels=physics_feature_channels,
             )
         )
     if arch == "firegraph":
@@ -545,23 +724,19 @@ def _apply_d4_track1_batch(
     cand: torch.Tensor,
     wind: torch.Tensor,
     op_idx: int,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    slope: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
     if op_idx == 0:
-        return feats, cur, cand, wind
-    f_w = feats.clone()
-    if f_w.shape[1] >= 7:
-        f_w[:, 6] = -f_w[:, 6]
-        f_w = transform_sincos_channels_d4(f_w, ((5, 6),), op_idx)
-        f_w[:, 6] = -f_w[:, 6]
-    else:
-        f_w = transform_sincos_channels_d4(f_w, (), op_idx)
-    w_w = wind.clone()
-    w_w[:, 1] = -w_w[:, 1]
-    w_w = transform_sincos_channels_d4(w_w, ((0, 1),), op_idx)
-    w_w[:, 1] = -w_w[:, 1]
+        return feats, cur, cand, wind, slope
+    feat_pairs: tuple[tuple[int, int], ...] = (
+        ((5, 6), (11, 12), (19, 20)) if feats.shape[1] >= 21 else ((5, 6),)
+    )
+    f_w = _apply_d4_vec_tensor(feats, feat_pairs, op_idx)
+    w_w = _apply_d4_vec_tensor(wind, ((0, 1),), op_idx)
+    s_w = _apply_d4_vec_tensor(slope, ((0, 1),), op_idx) if slope is not None else None
     c_w = transform_sincos_channels_d4(cur, (), op_idx)
     ca_w = transform_sincos_channels_d4(cand, (), op_idx)
-    return f_w, c_w, ca_w, w_w
+    return f_w, c_w, ca_w, w_w, s_w
 
 
 @torch.no_grad()
@@ -647,6 +822,14 @@ def evaluate_gofer_val(
             cur_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
             cand_b = torch.zeros((bs, 1, pad_h, pad_w), dtype=torch.float32)
             wind_b = torch.zeros((bs, 2, pad_h, pad_w), dtype=torch.float32)
+            has_slope = all("slope_xy" in it for it in chunk)
+            slope_b = torch.zeros((bs, 2, pad_h, pad_w), dtype=torch.float32) if has_slope else None
+            has_wh = all("weather_horizon" in it for it in chunk)
+            wh_b = (
+                torch.stack([it["weather_horizon"] for it in chunk], dim=0).to(dtype=torch.float32)
+                if has_wh
+                else None
+            )
             for b_i, it in enumerate(chunk):
                 hi, wi = int(it["features"].shape[1]), int(it["features"].shape[2])
                 feats_b[b_i, :, :hi, :wi] = it["features"]
@@ -654,23 +837,32 @@ def evaluate_gofer_val(
                 cand_b[b_i, :, :hi, :wi] = it["candidate"]
                 if "wind_xy" in it:
                     wind_b[b_i, :, :hi, :wi] = it["wind_xy"]
+                if slope_b is not None:
+                    slope_b[b_i, :, :hi, :wi] = it["slope_xy"]
 
             feats_dev = feats_b.to(device, non_blocking=True)
             cur_dev = cur_b.to(device, non_blocking=True)
             cand_dev = cand_b.to(device, non_blocking=True)
             wind_dev = wind_b.to(device, non_blocking=True)
+            slope_dev = slope_b.to(device, non_blocking=True) if slope_b is not None else None
+            wh_dev = wh_b.to(device, non_blocking=True) if wh_b is not None else None
             prob_acc: torch.Tensor | None = None
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
                 for op_idx in range(n_views):
-                    f_v, c_v, ca_v, w_v = _apply_d4_track1_batch(
-                        feats_dev, cur_dev, cand_dev, wind_dev, op_idx
+                    f_v, c_v, ca_v, w_v, s_v = _apply_d4_track1_batch(
+                        feats_dev, cur_dev, cand_dev, wind_dev, op_idx, slope=slope_dev
                     )
+                    extra_kw: dict[str, Any] = {}
+                    if wh_dev is not None and isinstance(model, RandersHurdleNBNet):
+                        extra_kw["weather_horizon"] = wh_dev
                     out = model(
                         f_v,
                         c_v,
                         ca_v,
                         wind_xy=w_v,
+                        slope_xy=s_v,
                         control_seed=1337 + chunk_idx + op_idx,
+                        **extra_kw,
                     )
                     p_v = out["marginal_prob"].float()
                     if op_idx != 0:
@@ -768,6 +960,7 @@ def evaluate_gofer_val(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Track 1 RH-NBNet / FireGraphNet")
     parser.add_argument("--data-root", type=Path, default=ROOT / "outputs" / "hourly_v1")
+    parser.add_argument("--covariates-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_rh_nbnet_dev")
     parser.add_argument("--arch", choices=("rh_nbnet", "firegraph"), default="rh_nbnet")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
@@ -798,12 +991,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
 
+    if args.covariates_dir is not None and args.pretrain_pyrostack_dir is not None:
+        raise ValueError("--pretrain-pyrostack-dir (11ch) cannot be combined with --covariates-dir (25ch)")
+
+    is_enriched = args.covariates_dir is not None
     model = build_track1_model(
         args.arch,
-        in_channels=11,
+        in_channels=ENRICHED_IN_CHANNELS if is_enriched else 11,
         base_channels=args.base_channels,
         eikonal_iters=args.eikonal_iters,
         control_mode=args.control_mode,
+        weather_horizon_dim=WEATHER_HORIZON_DIM if is_enriched else 0,
+        physics_feature_channels=ENRICHED_PHYSICS_CHANNELS if is_enriched else (),
     ).to(device)
     criterion = DecoupledRandersHurdleLoss()
     use_bf16 = device.type == "cuda"
@@ -887,6 +1086,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         crop_size=args.crop_size,
         augment_d4=True,
         seed=args.seed,
+        covariates_dir=args.covariates_dir,
+        cov_stats=None,
     )
     val_ds = GOFERHourlyDataset(
         args.data_root,
@@ -895,6 +1096,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         crop_size=None,
         augment_d4=False,
         seed=args.seed + 1,
+        covariates_dir=args.covariates_dir,
+        cov_stats=train_ds.cov_stats,
     )
     num_w_main = 0 if (args.dry_run_max_cases or os.name == "nt") else min(2, os.cpu_count() or 2)
     train_loader = DataLoader(
@@ -949,12 +1152,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             cur = batch["current"].to(device, non_blocking=True)
             cand = batch["candidate"].to(device, non_blocking=True)
             wind = batch["wind_xy"].to(device, non_blocking=True)
+            slope = batch["slope_xy"].to(device, non_blocking=True) if "slope_xy" in batch else None
+            wh = (
+                batch["weather_horizon"].to(device, non_blocking=True)
+                if "weather_horizon" in batch
+                else None
+            )
             tgt_g = batch["target_growth"].to(device, non_blocking=True)
             tgt_tsdf = batch["target_tsdf"].to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
+            extra_kw: dict[str, Any] = {}
+            if wh is not None and isinstance(model, RandersHurdleNBNet):
+                extra_kw["weather_horizon"] = wh
             with torch.amp.autocast(device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(feats, cur, cand, wind_xy=wind, control_seed=args.seed + epoch * 1000 + b_idx)
+                out = model(
+                    feats,
+                    cur,
+                    cand,
+                    wind_xy=wind,
+                    slope_xy=slope,
+                    control_seed=args.seed + epoch * 1000 + b_idx,
+                    **extra_kw,
+                )
                 losses = criterion(out, tgt_g, cand, target_tsdf=tgt_tsdf)
                 loss = losses["total"]
             loss.backward()
@@ -1015,6 +1235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "source": best_source,
                     "model": best_weights,
                     "val": cand_res,
+                    "cov_stats": train_ds.cov_stats,
                     "args": {k: str(v) for k, v in vars(args).items()},
                 },
                 best_path,
@@ -1024,6 +1245,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "schema": "wfd_track1_rh_nbnet_receipt_v1",
                 "arch": args.arch,
                 "control_mode": args.control_mode,
+                "in_channels": ENRICHED_IN_CHANNELS if is_enriched else 11,
+                "weather_horizon_dim": WEATHER_HORIZON_DIM if is_enriched else 0,
+                "cov_stats": train_ds.cov_stats,
                 "best_epoch": epoch,
                 "best_source": best_source,
                 "best_val_mean_growth_iou": best_mean_iou,
@@ -1044,6 +1268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "scheduler": scheduler.state_dict(),
                 "best_mean_iou": best_mean_iou,
                 "best_source": best_source,
+                "cov_stats": train_ds.cov_stats,
                 "history": history,
             },
             last_ckpt_path,
