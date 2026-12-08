@@ -23,6 +23,9 @@ NOTEBOOKS: tuple[str, ...] = (
     "04_track1_rh_nbnet_hourly.ipynb",
     "05_track2_wsts_utae_ar_12fold.ipynb",
     "06_track3_fcer_dudes_calibration.ipynb",
+    "07_track2_12fold_e1_campaign_24h.ipynb",
+    "08_track1_v6_enriched_25ch_hourly_24h.ipynb",
+    "09_track2_v2_hf_backbones_and_track3_dudes_24h.ipynb",
 )
 
 

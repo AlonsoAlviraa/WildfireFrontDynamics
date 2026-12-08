@@ -1,0 +1,17 @@
+{
+  "id": "alonsoalvira/wfd-k3-track2-v2-ablation-dudes-f0",
+  "title": "WFD K3 Track 2 v2 Ablation DUDES F0",
+  "code_file": "run_k3_track2_v2_ablation_dudes.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "alonsoalvira/wfd-wsts-fold0-trainval-hdf5-v1"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

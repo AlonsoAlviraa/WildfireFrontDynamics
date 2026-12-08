@@ -1,0 +1,17 @@
+{
+  "id": "alonsoalvira/wfd-k4-track2-12fold-e1-worker",
+  "title": "WFD K4 Track 2 12-Fold E1 Worker",
+  "code_file": "run_k4_track2_12fold_e1_fold_worker.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "alonsoalvira/wfd-wsts-fold0-trainval-hdf5-v1"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

@@ -1,0 +1,17 @@
+{
+  "id": "alonsoalvira/wfd-k1-track1-v6-enriched-25ch",
+  "title": "WFD K1 Track 1 v6 Enriched 25ch",
+  "code_file": "run_k1_track1_v6_enriched.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "alonsoalvira/wfd-gofer-enriched-trainval-v1"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
