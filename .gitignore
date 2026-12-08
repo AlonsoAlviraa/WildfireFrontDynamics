@@ -75,6 +75,7 @@ coverage.xml
 .ipynb_checkpoints/
 *.ipynb
 !colab/*.ipynb
+!kaggle_job/next24h/*/*.ipynb
 
 # ─── IDE / Editor ────────────────────────────────────────────
 .vscode/
