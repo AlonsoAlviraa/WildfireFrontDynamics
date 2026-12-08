@@ -680,3 +680,141 @@ def test_gn_res18_sparse_calibration_and_rollout_bn_guard() -> None:
     _ = r2_model(xb_veg, rollout_steps=2, return_aux=True)
     assert all(int(bn.num_batches_tracked.item()) == 1 for bn in bns)
     assert all(bn.training is True for bn in bns)
+
+
+def test_ensemble_frozen_calibration_aggregator_and_recipe_contract(tmp_path: Path) -> None:
+    import hashlib
+
+    from scripts.eval_track2_12fold_ensemble import aggregate_12fold_campaign
+    from wildfire_front.ml.wsts_12fold_protocol import official_fold_row
+    from wildfire_front.ml.wsts_recipe_contract import SCHEMA as RECIPE_SCHEMA
+    from wildfire_front.ml.wsts_recipe_contract import recipe_errors
+
+    class _EnsDummyDS(Dataset[tuple[torch.Tensor, torch.Tensor]]):
+        def __len__(self) -> int:
+            return 2
+
+        def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+            x = torch.zeros(5, 43, 64, 64)
+            y = torch.zeros(64, 64)
+            y[16:32, 16:32] = 1.0
+            x[:, 39, 16:32, 16:32] = 1.0
+            return x, y
+
+    class _FixedModelA(torch.nn.Module):
+        def forward(self, z: torch.Tensor, **kwargs: object) -> torch.Tensor:
+            return z[:, -1, 39:40] * 3.0 - 1.5
+
+    class _FixedModelB(torch.nn.Module):
+        def forward(self, z: torch.Tensor, **kwargs: object) -> torch.Tensor:
+            return z[:, -1, 39:40] * 2.5 - 1.0
+
+    loader = DataLoader(_EnsDummyDS(), batch_size=1, sampler=SequentialSampler(_EnsDummyDS()))
+    models = [(_FixedModelA(), 1.0), (_FixedModelB(), 1.2)]
+
+    with pytest.raises(ValueError, match="fixed_blend_mode is required"):
+        evaluate_ensemble_tiled128(
+            models, loader, torch.device("cpu"), expected_year=None, tile_size=64, tta_views=1, fit_calibration=False
+        )
+
+    rep_frozen = evaluate_ensemble_tiled128(
+        models,
+        loader,
+        torch.device("cpu"),
+        expected_year=None,
+        tile_size=64,
+        tta_views=1,
+        fit_calibration=False,
+        fixed_blend_mode="logit_mean",
+        fixed_temperature=1.25,
+        fixed_threshold=0.6,
+    )
+    cal = rep_frozen["area_calibrated"]
+    assert cal["calibration_fitted_on"] == "val_frozen"
+    assert cal["temperature"] == 1.25
+    assert cal["threshold"] == 0.6
+    assert rep_frozen["ensemble_blend_mode"] == "logit_mean"
+    assert cal["val_f1"] > 0.90
+
+    # Campaign aggregator across synthetic 12 folds
+    camp_root = tmp_path / "campaign_12fold"
+    for k in range(12):
+        row = official_fold_row(k)
+        ens_dir = camp_root / f"fold_{k:02d}" / "ensemble"
+        ens_dir.mkdir(parents=True)
+        (ens_dir / f"FOLD_{k:02d}_ENSEMBLE_TEST_REPORT.json").write_text(
+            json.dumps(
+                {
+                    "schema": "wfd_track2_12fold_ensemble_test_v1",
+                    "fold_id": k,
+                    "test_year": row["test_year"],
+                    "test_evaluated": True,
+                    "tiled128_test_ap": 0.49 + 0.001 * k,
+                    "test_event_metrics": {
+                        "area_calibrated": {"val_f1": 0.53, "val_iou": 0.36, "area_ratio": 1.0}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        bb_dir = camp_root / f"fold_{k:02d}" / "convnext_tiny"
+        bb_dir.mkdir(parents=True)
+        (bb_dir / f"REPORT_fold{k}_convnext_tiny_none.json").write_text(
+            json.dumps({"backbone": "convnext_tiny", "fold_id": k, "control_mode": "none"}),
+            encoding="utf-8",
+        )
+        (bb_dir / f"FOLD_{k:02d}_TEST_REPORT.json").write_text(
+            json.dumps(
+                {
+                    "schema": "wfd_track2_12fold_single_test_v1",
+                    "fold_id": k,
+                    "test_year": row["test_year"],
+                    "test_evaluated": True,
+                    "tiled128_test_ap": 0.48 + 0.001 * k,
+                    "test_event_metrics": {
+                        "area_calibrated": {"val_f1": 0.52, "val_iou": 0.35, "area_ratio": 0.99}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    summary = aggregate_12fold_campaign(camp_root)
+    assert summary["ensemble"]["num_completed"] == 12
+    assert summary["ensemble"]["beats_sota_0478"] is True
+    assert summary["ensemble"]["beats_industry_0475"] is True
+    assert set(summary["ensemble"]["per_test_year_mean_ap"]) == {"2018", "2019", "2020", "2021"}
+    assert summary["single_models"]["convnext_tiny"]["num_completed"] == 12
+
+    runner_sha = hashlib.sha256(Path("scripts/train_track2_wsts_utae_ar.py").read_bytes()).hexdigest()
+    recipe = {
+        "schema": RECIPE_SCHEMA,
+        "status": "frozen_before_new_campaign_test",
+        "dataset": "WildfireSpreadTS_2018_2021",
+        "metric": "pooled_valid_pixel_ap_tiled128",
+        "checkpoint_selection": "best_validation_ap",
+        "test_used_for_selection": False,
+        "historical_test_exposure_disclosed": True,
+        "historical_test_exposure": "Pre-freeze exploratory diagnostics prior to Dec 2026.",
+        "training_protocol": {
+            "architecture": "PhysicsGatedUTAEAR(convnext_tiny + resnet18, logit_mean)",
+            "features": "all_43ch_sincos_modis17",
+            "initialization": "timm_imagenet_pretrained",
+            "optimizer": "AdamW(lr_convnext=2e-4, lr_res18=3e-4, wd=2e-2/1e-2, ema=0.996)",
+            "budget": "24 epochs, batch_size=16, eval_start=12, eval_every=4, tta=4",
+            "seed_policy": "seed=42_deterministic_per_fold",
+            "normalization": "per_fold_train_years_only",
+        },
+        "fold_runners": [
+            {
+                "fold_id": k,
+                "train_years": official_fold_row(k)["train_years"],
+                "val_year": official_fold_row(k)["val_year"],
+                "test_year": official_fold_row(k)["test_year"],
+                "runner_sha256": runner_sha,
+            }
+            for k in range(12)
+        ],
+    }
+    for k in range(12):
+        assert recipe_errors(recipe, fold_id=k, runner_sha256=runner_sha) == []

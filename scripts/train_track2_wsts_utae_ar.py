@@ -966,9 +966,36 @@ def evaluate_tiled128(
         )
 
     ap_report = acc.finish()
-    cal: dict[str, Any]
+    ap_report["area_calibrated"] = _finalize_area_calibration(
+        fit_calibration=fit_calibration,
+        cal_logits=cal_logits,
+        cal_targets=cal_targets,
+        temp_safe=temp_safe,
+        fixed_threshold=float(fixed_threshold),
+        tp_tot=tp_tot,
+        fp_tot=fp_tot,
+        fn_tot=fn_tot,
+        pred_tot=pred_tot,
+        pos_tot=pos_tot,
+    )
+    return ap_report
+
+
+def _finalize_area_calibration(
+    *,
+    fit_calibration: bool,
+    cal_logits: Sequence[np.ndarray],
+    cal_targets: Sequence[np.ndarray],
+    temp_safe: float,
+    fixed_threshold: float,
+    tp_tot: float,
+    fp_tot: float,
+    fn_tot: float,
+    pred_tot: float,
+    pos_tot: float,
+) -> dict[str, Any]:
     if fit_calibration:
-        cal = (
+        cal: dict[str, Any] = (
             dict(
                 calibrate_temperature_and_area_threshold(
                     np.concatenate(cal_logits), np.concatenate(cal_targets)
@@ -978,19 +1005,17 @@ def evaluate_tiled128(
             else {"temperature": 1.0, "threshold": 0.5, "val_f1": 0.0, "val_iou": 0.0, "area_ratio": 1.0}
         )
         cal["calibration_fitted_on"] = "val"
-    else:
-        f1 = (2.0 * tp_tot) / max(1.0, 2.0 * tp_tot + fp_tot + fn_tot) if pos_tot > 0 else 0.0
-        iou = tp_tot / max(1.0, tp_tot + fp_tot + fn_tot) if pos_tot > 0 else 0.0
-        cal = {
-            "temperature": float(temp_safe),
-            "threshold": float(fixed_threshold),
-            "val_f1": f1,
-            "val_iou": iou,
-            "area_ratio": pred_tot / max(1.0, pos_tot),
-            "calibration_fitted_on": "val_frozen",
-        }
-    ap_report["area_calibrated"] = cal
-    return ap_report
+        return cal
+    f1 = (2.0 * tp_tot) / max(1.0, 2.0 * tp_tot + fp_tot + fn_tot) if pos_tot > 0 else 0.0
+    iou = tp_tot / max(1.0, tp_tot + fp_tot + fn_tot) if pos_tot > 0 else 0.0
+    return {
+        "temperature": float(temp_safe),
+        "threshold": float(fixed_threshold),
+        "val_f1": f1,
+        "val_iou": iou,
+        "area_ratio": pred_tot / max(1.0, pos_tot),
+        "calibration_fitted_on": "val_frozen",
+    }
 
 
 @torch.no_grad()
@@ -1003,13 +1028,21 @@ def evaluate_ensemble_tiled128(
     tile_size: int = 128,
     tta_views: int = 4,
     tile_batch_size: int = 64,
+    fit_calibration: bool = True,
+    fixed_blend_mode: str | None = None,
+    fixed_temperature: float = 1.0,
+    fixed_threshold: float = 0.5,
     max_cal_pixels: int = 2_000_000,
     means: np.ndarray | None = None,
     stds: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate multi-backbone temperature-calibrated ensemble AP across exact non-overlapping 128px tiles."""
+    """Evaluate multi-backbone ensemble AP across exact 128px tiles (zero TEST leak when fit_calibration=False)."""
     if not models_and_temps:
         raise ValueError("models_and_temps must be non-empty")
+    if fixed_blend_mode is not None and fixed_blend_mode not in {"logit_mean", "prob_mean"}:
+        raise ValueError(f"Unsupported fixed_blend_mode={fixed_blend_mode!r}")
+    if not fit_calibration and fixed_blend_mode not in {"logit_mean", "prob_mean"}:
+        raise ValueError("fixed_blend_mode is required when fit_calibration=False")
     was_training = [m.training for m, _ in models_and_temps]
     for m, _ in models_and_temps:
         m.eval()
@@ -1021,6 +1054,8 @@ def evaluate_ensemble_tiled128(
     cal_logits_logit: list[np.ndarray] = []
     cal_targets: list[np.ndarray] = []
     cal_kept = 0
+    tp_tot, fp_tot, fn_tot, pos_tot, pred_tot = 0.0, 0.0, 0.0, 0.0, 0.0
+    temp_safe = max(1e-3, float(fixed_temperature))
     n_total = len(loader)
     per_sample_budget = max(256, max_cal_pixels // max(1, n_total))
     cal_cap = int(max_cal_pixels * 1.5)
@@ -1069,12 +1104,28 @@ def evaluate_ensemble_tiled128(
                 t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
                 acc_prob.add(event_id, probs_mean, t_np)
                 acc_logit.add(event_id, probs_from_logit, t_np)
-                if cal_kept < cal_cap:
-                    cal_logits_prob.append(logits_from_prob[::scene_stride])
-                    cal_logits_logit.append(logits_mean[::scene_stride])
-                    t_sub = t_np[::scene_stride].astype(np.float32)
-                    cal_targets.append(t_sub)
-                    cal_kept += int(t_sub.size)
+                if fit_calibration:
+                    if cal_kept < cal_cap:
+                        cal_logits_prob.append(logits_from_prob[::scene_stride])
+                        cal_logits_logit.append(logits_mean[::scene_stride])
+                        t_sub = t_np[::scene_stride].astype(np.float32)
+                        cal_targets.append(t_sub)
+                        cal_kept += int(t_sub.size)
+                else:
+                    chosen_logits = logits_mean if fixed_blend_mode == "logit_mean" else logits_from_prob
+                    p_frozen = 1.0 / (
+                        1.0 + np.exp(-np.clip(chosen_logits.astype(np.float64) / temp_safe, -40.0, 40.0))
+                    )
+                    pred_m = p_frozen >= float(fixed_threshold)
+                    tgt_m = t_np > 0
+                    inter = float(np.logical_and(pred_m, tgt_m).sum())
+                    pred_area = float(pred_m.sum())
+                    tgt_area = float(tgt_m.sum())
+                    tp_tot += inter
+                    pred_tot += pred_area
+                    pos_tot += tgt_area
+                    fp_tot += pred_area - inter
+                    fn_tot += tgt_area - inter
             if n_total >= 500 and (idx + 1) % 1000 == 0:
                 print(
                     f"[Track2 Ensemble Eval] {idx + 1}/{n_total} elapsed={time.perf_counter() - t_ev0:.1f}s",
@@ -1088,7 +1139,15 @@ def evaluate_ensemble_tiled128(
     rep_logit = acc_logit.finish()
     prob_ap = float(rep_prob["micro_average_precision"])
     logit_ap = float(rep_logit["micro_average_precision"])
-    if logit_ap > prob_ap:
+    if fixed_blend_mode == "logit_mean":
+        blend_mode = "logit_mean"
+        ap_report = rep_logit
+        chosen_cal_logits = cal_logits_logit
+    elif fixed_blend_mode == "prob_mean":
+        blend_mode = "prob_mean"
+        ap_report = rep_prob
+        chosen_cal_logits = cal_logits_prob
+    elif logit_ap > prob_ap:
         blend_mode = "logit_mean"
         ap_report = rep_logit
         chosen_cal_logits = cal_logits_logit
@@ -1099,17 +1158,18 @@ def evaluate_ensemble_tiled128(
     ap_report["prob_mean_ap"] = prob_ap
     ap_report["logit_mean_ap"] = logit_ap
     ap_report["ensemble_blend_mode"] = blend_mode
-    cal: dict[str, Any] = (
-        dict(
-            calibrate_temperature_and_area_threshold(
-                np.concatenate(chosen_cal_logits), np.concatenate(cal_targets)
-            )
-        )
-        if chosen_cal_logits
-        else {"temperature": 1.0, "threshold": 0.5, "val_f1": 0.0, "val_iou": 0.0, "area_ratio": 1.0}
+    ap_report["area_calibrated"] = _finalize_area_calibration(
+        fit_calibration=fit_calibration,
+        cal_logits=chosen_cal_logits,
+        cal_targets=cal_targets,
+        temp_safe=temp_safe,
+        fixed_threshold=float(fixed_threshold),
+        tp_tot=tp_tot,
+        fp_tot=fp_tot,
+        fn_tot=fn_tot,
+        pred_tot=pred_tot,
+        pos_tot=pos_tot,
     )
-    cal["calibration_fitted_on"] = "val"
-    ap_report["area_calibrated"] = cal
     return ap_report
 
 
