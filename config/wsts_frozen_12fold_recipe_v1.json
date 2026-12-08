@@ -1,0 +1,403 @@
+{
+  "schema": "wfd_wsts_common_recipe_v1",
+  "status": "frozen_before_new_campaign_test",
+  "dataset": "WildfireSpreadTS_2018_2021",
+  "metric": "pooled_valid_pixel_ap_tiled128",
+  "checkpoint_selection": "best_validation_ap",
+  "test_used_for_selection": false,
+  "historical_test_exposure_disclosed": true,
+  "historical_test_exposure": "Earlier legacy Track 2 campaigns prior to Track 2 v3.1 PhysicsGatedUTAEAR evaluated 12-fold TEST years historically. In contrast, the entire Track 2 v3.1 PhysicsGatedUTAEAR Fold-0 architecture, feature, and ensemble selection (run1..run5, E1..E3, Part A inference sensitivity, and Part B retrained constant/shuffled controls) ran exclusively on sealed Fold-0 (train=[2018, 2019], val=2020, BAD2021=0, test_evaluated=false).",
+  "training_protocol": {
+    "architecture": "PhysicsGatedUTAEAR (2-member E1 ensemble: convnext_tiny + resnet18, attention_heads=16, full_res_env_channels=24, use_reliability_gate=true, use_physics_attention=false, use_advection=false, rollout_steps=1, rollout_weight=0.35, convnext_tiny drop_path_rate=0.1, resnet18 drop_path_rate=0.05)",
+    "features": "all (43 channels: 23 raw WSTS daily channels + 20 engineered directional wind/slope/moisture/fire-history channels)",
+    "initialization": "timm ImageNet pretrained backbones (pretrained_loaded=true)",
+    "optimizer": "AdamW (lr=3e-4, encoder_lr_mult=0.5, weight_decay=1e-2, warmup_epochs=1, cosine schedule, loss=bce_tsdf, bce_pos_weight=10.0, tsdf_weight=0.02, dice_weight=0.0, ema_decay=0.996)",
+    "budget": "18 epochs per member per fold, batch_size=16, eval_start=12, eval_every=6, final_tta_views=4, best_source chosen on VAL between raw and EMA",
+    "seed_policy": "fixed deterministic seed=42 per fold (torch.manual_seed + numpy.random.seed)",
+    "normalization": "per-fold z-score mean/std computed strictly on that fold's train_years only (VAL and TEST never touch normalization or pos_weight)",
+    "ensemble_protocol": {
+      "name": "E1: ensemble_top2_all",
+      "members": [
+        {
+          "backbone": "convnext_tiny",
+          "feature_subset": "all",
+          "drop_path_rate": 0.1
+        },
+        {
+          "backbone": "resnet18",
+          "feature_subset": "all",
+          "drop_path_rate": 0.05
+        }
+      ],
+      "blend_mode": "logit_mean",
+      "tta_views": 4,
+      "calibration_policy": "fit temperature & threshold on fold VAL only, freeze for single fold TEST pass",
+      "eval_runner": "scripts/eval_track2_12fold_ensemble.py",
+      "eval_runner_sha256": "07811559cc4ff2c8172a7ae7c86d77481dea7f53e7af65a5cf55725b57786cb8"
+    }
+  },
+  "fold_runners": [
+    {
+      "fold_id": 0,
+      "train_years": [
+        2018,
+        2019
+      ],
+      "val_year": 2020,
+      "test_year": 2021,
+      "test_dataset_slug": "wfd-wsts-fold00-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 1,
+      "train_years": [
+        2018,
+        2019
+      ],
+      "val_year": 2021,
+      "test_year": 2020,
+      "test_dataset_slug": "wfd-wsts-fold01-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 2,
+      "train_years": [
+        2018,
+        2020
+      ],
+      "val_year": 2019,
+      "test_year": 2021,
+      "test_dataset_slug": "wfd-wsts-fold02-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 3,
+      "train_years": [
+        2018,
+        2020
+      ],
+      "val_year": 2021,
+      "test_year": 2019,
+      "test_dataset_slug": "wfd-wsts-fold03-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 4,
+      "train_years": [
+        2018,
+        2021
+      ],
+      "val_year": 2019,
+      "test_year": 2020,
+      "test_dataset_slug": "wfd-wsts-fold04-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 5,
+      "train_years": [
+        2018,
+        2021
+      ],
+      "val_year": 2020,
+      "test_year": 2019,
+      "test_dataset_slug": "wfd-wsts-fold05-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 6,
+      "train_years": [
+        2019,
+        2020
+      ],
+      "val_year": 2018,
+      "test_year": 2021,
+      "test_dataset_slug": "wfd-wsts-fold06-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 7,
+      "train_years": [
+        2019,
+        2020
+      ],
+      "val_year": 2021,
+      "test_year": 2018,
+      "test_dataset_slug": "wfd-wsts-fold07-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 8,
+      "train_years": [
+        2019,
+        2021
+      ],
+      "val_year": 2018,
+      "test_year": 2020,
+      "test_dataset_slug": "wfd-wsts-fold08-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 9,
+      "train_years": [
+        2019,
+        2021
+      ],
+      "val_year": 2020,
+      "test_year": 2018,
+      "test_dataset_slug": "wfd-wsts-fold09-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 10,
+      "train_years": [
+        2020,
+        2021
+      ],
+      "val_year": 2018,
+      "test_year": 2019,
+      "test_dataset_slug": "wfd-wsts-fold10-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    },
+    {
+      "fold_id": 11,
+      "train_years": [
+        2020,
+        2021
+      ],
+      "val_year": 2019,
+      "test_year": 2018,
+      "test_dataset_slug": "wfd-wsts-fold11-test-hdf5-v1",
+      "runner_path": "scripts/train_track2_wsts_utae_ar.py",
+      "runner_sha256": "77bc80aa834d78dc7d419cc2e7ed7daf08531149f605fb2f3c5aa23698d6b3e5"
+    }
+  ],
+  "fold0_selection_receipts": {
+    "fold_id": 0,
+    "train_years": [
+      2018,
+      2019
+    ],
+    "val_year": 2020,
+    "sealed_test_year": 2021,
+    "bad2021_count": 0,
+    "test_evaluated": false,
+    "parent_fold0_ap": 0.4420984000355214,
+    "freeze_gate_ap": 0.455217,
+    "sota_12fold_target_ap": 0.478,
+    "single_models": {
+      "run4_convnext_all_bce": {
+        "backbone": "convnext_tiny",
+        "feature_subset": "all",
+        "drop_path_rate": 0.1,
+        "pretrained_loaded": true,
+        "control_mode": "none",
+        "best_epoch": 18,
+        "best_source": "raw",
+        "final_tta_views": 4,
+        "best_val_ap": 0.484841101623128,
+        "final_tta_val_ap": 0.484841101623128,
+        "temperature": 0.7403838467258237,
+        "threshold": 0.8661915465689133,
+        "val_f1": 0.5313427122212652,
+        "val_iou": 0.36178808810113383,
+        "area_ratio": 0.9906648885502001,
+        "clears_freeze_gate": true,
+        "checkpoint_sha256": "0e9eaa3b781ec4f11c474807a3c019240b4d34313df273c6cff4762bd335e01a",
+        "ema_sha256": "1d2328d8d970c1d77e5840096208919a784ffead58852ba788f8b406bbbbd7a7",
+        "test_evaluated": false
+      },
+      "run2_res18_all_bce": {
+        "backbone": "resnet18",
+        "feature_subset": "all",
+        "drop_path_rate": 0.05,
+        "pretrained_loaded": true,
+        "control_mode": "none",
+        "best_epoch": 12,
+        "best_source": "raw",
+        "final_tta_views": 4,
+        "best_val_ap": 0.4767153555868918,
+        "final_tta_val_ap": 0.4767153555868918,
+        "temperature": 0.722960435158415,
+        "threshold": 0.83,
+        "val_f1": 0.5251850514533309,
+        "val_iou": 0.3561023381074795,
+        "area_ratio": 1.1104972375690607,
+        "clears_freeze_gate": true,
+        "checkpoint_sha256": "fd629147dcaca4a2648420bc7bc13aa1166d0bc1f025de9e4d44a423797d2f61",
+        "ema_sha256": "26c44e3d089b11d3fe1c3ffbba1285896843b70e9446e137f839b6c582f23d78",
+        "test_evaluated": false
+      },
+      "run1_res18_veg_bce": {
+        "backbone": "resnet18",
+        "feature_subset": "veg",
+        "pretrained_loaded": true,
+        "control_mode": "none",
+        "best_epoch": 18,
+        "best_source": "raw",
+        "final_tta_views": 4,
+        "best_val_ap": 0.45895351346771035,
+        "final_tta_val_ap": 0.45895351346771035,
+        "temperature": 0.6628364962860767,
+        "threshold": 0.8682798645828556,
+        "val_f1": 0.5212947189097104,
+        "val_iou": 0.35253456221198154,
+        "area_ratio": 1.0129548485425794,
+        "clears_freeze_gate": true,
+        "checkpoint_sha256": "15951dfd7995a9a37b91f1b25c3de1490354667589d629faf7c3635cd7223921",
+        "test_evaluated": false
+      },
+      "run3_gnres18_all_bce": {
+        "backbone": "wsts_gn_res18",
+        "feature_subset": "all",
+        "pretrained_loaded": false,
+        "control_mode": "none",
+        "best_epoch": 30,
+        "best_source": "raw",
+        "final_tta_views": 4,
+        "best_val_ap": 0.4422510851378778,
+        "val_f1": 0.5003447256968384,
+        "val_iou": 0.33363982661237357,
+        "area_ratio": 0.9342731948942655,
+        "clears_freeze_gate": false,
+        "checkpoint_sha256": "2033a11f3c32ac566c2a852d3efd219de7ed3e78a62e54c62ecbd26287b9c691",
+        "test_evaluated": false
+      },
+      "run5_effv2s_all_bce": {
+        "backbone": "tf_efficientnetv2_s.in21k_ft_in1k",
+        "feature_subset": "all",
+        "best_epoch": 18,
+        "status": "interrupted_by_L4_recycle_not_resumed",
+        "best_val_ap": 0.4333862852357378,
+        "val_f1": 0.49876355335742817,
+        "val_iou": 0.3322351748606183,
+        "area_ratio": 1.0030481996570775,
+        "clears_freeze_gate": false,
+        "test_evaluated": false
+      }
+    },
+    "ensembles": {
+      "E1": {
+        "name": "ensemble_top2_all",
+        "members": [
+          "run4_convnext_all_bce",
+          "run2_res18_all_bce"
+        ],
+        "tta_views": 4,
+        "blend_mode": "logit_mean",
+        "ensemble_val_ap": 0.49613503920693597,
+        "prob_mean_ap": 0.49472261696311953,
+        "temperature": 1.01903018259173,
+        "threshold": 0.8499999999999999,
+        "val_f1": 0.5354691075514875,
+        "val_iou": 0.365625,
+        "area_ratio": 0.9980948752143265,
+        "clears_freeze_gate": true,
+        "beats_sota_target": true,
+        "selected_for_12fold": true,
+        "test_evaluated": false
+      },
+      "E2": {
+        "name": "ensemble_top3_with_veg",
+        "members": [
+          "run4_convnext_all_bce",
+          "run2_res18_all_bce",
+          "run1_res18_veg_bce"
+        ],
+        "tta_views": 4,
+        "blend_mode": "logit_mean",
+        "ensemble_val_ap": 0.4956576936584388,
+        "prob_mean_ap": 0.4945928603479325,
+        "temperature": 1.0389156878270682,
+        "threshold": 0.8599999999999999,
+        "val_f1": 0.5355436372501219,
+        "val_iou": 0.36569449993341324,
+        "area_ratio": 0.9537054677081349,
+        "clears_freeze_gate": true,
+        "beats_sota_target": true,
+        "test_evaluated": false
+      },
+      "E3": {
+        "name": "ensemble_top4_all",
+        "members": [
+          "run4_convnext_all_bce",
+          "run2_res18_all_bce",
+          "run1_res18_veg_bce",
+          "run3_gnres18_all_bce"
+        ],
+        "tta_views": 4,
+        "blend_mode": "logit_mean",
+        "ensemble_val_ap": 0.49409713367677827,
+        "prob_mean_ap": 0.49199167353390555,
+        "temperature": 1.0447664946977553,
+        "threshold": 0.8338650518470924,
+        "val_f1": 0.5332184568255792,
+        "val_iou": 0.36352956533089675,
+        "area_ratio": 0.990093351114498,
+        "clears_freeze_gate": true,
+        "beats_sota_target": true,
+        "test_evaluated": false
+      }
+    },
+    "causal_physics_controls": {
+      "part_a_inference_sensitivity": {
+        "source_file": "run4_convnext_all_bce/PHYSICS_SENSITIVITY_FOLD0_VAL.json",
+        "backbone": "convnext_tiny",
+        "feature_subset": "all",
+        "checkpoint_sha256": "0e9eaa3b781ec4f11c474807a3c019240b4d34313df273c6cff4762bd335e01a",
+        "val_year": 2020,
+        "tta_views": 1,
+        "none_ap": 0.4776023529232648,
+        "constant_ap": 0.47402869705786377,
+        "shuffled_ap": 0.477489300474089,
+        "delta_none_minus_constant": 0.0035736558654010375,
+        "delta_none_minus_shuffled": 0.00011305244917581003,
+        "test_evaluated": false
+      },
+      "part_b1_retrained_constant": {
+        "source_file": "run2_res18_all_bce_ctrl_constant/REPORT_fold0_resnet18_constant.json",
+        "backbone": "resnet18",
+        "feature_subset": "all",
+        "control_mode": "constant",
+        "best_epoch": 12,
+        "best_source": "raw",
+        "final_tta_views": 4,
+        "final_tta_val_ap": 0.4728228092245264,
+        "val_f1": 0.52670022702596,
+        "val_iou": 0.3574969851266247,
+        "area_ratio": 0.930081920365784,
+        "delta_vs_real_physics_res18": -0.003892546362365412,
+        "checkpoint_sha256": "497e2732813a5056d23b9d81927c4f8efd599f6944fa7e9a518bb731d4e8c069",
+        "ema_sha256": "57872cbb10ae339b3e58f77709b61d81007ff63dfb051b6fecb43f7e1e8700db",
+        "test_evaluated": false
+      },
+      "part_b2_retrained_shuffled": {
+        "source_file": "run2_res18_all_bce_ctrl_shuffled/REPORT_fold0_resnet18_shuffled.json",
+        "backbone": "resnet18",
+        "feature_subset": "all",
+        "control_mode": "shuffled",
+        "best_epoch": 12,
+        "best_source": "ema",
+        "final_tta_views": 4,
+        "final_tta_val_ap": 0.4692963372714809,
+        "val_f1": 0.5264635124298316,
+        "val_iou": 0.3572789115646258,
+        "area_ratio": 0.9005524861878453,
+        "delta_vs_real_physics_res18": -0.007419018315410919,
+        "checkpoint_sha256": "30db2178e12165c66310572f943852d204c3a495dea22542a831c6d264a0be6c",
+        "ema_sha256": "0953a416591796b297bafade39c61c489c44184ba6433f9d3b606266c3bfdae2",
+        "test_evaluated": false
+      }
+    }
+  }
+}
