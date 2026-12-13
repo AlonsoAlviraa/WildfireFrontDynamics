@@ -95,3 +95,42 @@ def test_oof_confidence_excludes_certain_background_and_residual_identity(tmp_pa
     with torch.no_grad():
         out = bb(x)
     assert torch.allclose(out, x[:, -1:], atol=1e-6)
+
+
+def test_edt_fcer_mask_matches_binary_dilation_and_total_entropy_target(tmp_path: Path) -> None:
+    from scipy.ndimage import binary_dilation, binary_erosion
+
+    rng = np.random.default_rng(77)
+    for _ in range(10):
+        gt = rng.random((48, 48)) > 0.92
+        pred = rng.random((48, 48)) > 0.90
+        if not gt.any():
+            gt[20:28, 20:28] = True
+        asd, mask = compute_asd_and_fcer_mask(pred, gt, radius_multiplier=1.0)
+        bt = gt ^ binary_erosion(gt)
+        bp = pred ^ binary_erosion(pred) if pred.any() else pred
+        rad = int(np.clip(round(asd), 2, 24))
+        yy, xx = np.ogrid[-rad : rad + 1, -rad : rad + 1]
+        struct = (xx * xx + yy * yy) <= (rad * rad)
+        ref = binary_dilation(bt, structure=struct) | binary_dilation(bp, structure=struct)
+        assert np.array_equal(mask, ref)
+
+    n, h, w = 8, 32, 32
+    yy, xx = np.mgrid[:h, :w]
+    r = np.sqrt((xx - 16) ** 2 + (yy - 16) ** 2)
+    features = rng.normal(0.0, 1.0, size=(n, 8, h, w)).astype(np.float32)
+    member_logits = np.broadcast_to((6.0 - r) * 0.5, (3, n, h, w)).copy().astype(np.float32)
+    targets = np.broadcast_to(r <= 6.0, (n, h, w)).copy()
+    events = [f"ev_{i % 4}" for i in range(n)]
+    rep = run_dudes_calibration(
+        features,
+        member_logits,
+        targets,
+        events,
+        tmp_path,
+        epochs=2,
+        batch_size=2,
+        uq_target="total_entropy",
+    )
+    assert rep["uq_target"] == "total_entropy"
+    assert np.isfinite(rep["student_calibrated"]["fcer_metrics"]["fcer_brier"])

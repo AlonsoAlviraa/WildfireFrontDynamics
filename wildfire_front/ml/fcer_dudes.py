@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 import torch
-from scipy.ndimage import binary_dilation, binary_erosion, distance_transform_edt
+from scipy.ndimage import binary_erosion, distance_transform_edt
 from scipy.optimize import minimize_scalar
 from sklearn.metrics import average_precision_score, roc_auc_score
 from torch import nn
@@ -54,17 +54,16 @@ def compute_asd_and_fcer_mask(
     bt = _boundary_pixels(gt_b)
     if not bt.any():
         return float("nan"), np.zeros_like(gt_b)
+    dt = distance_transform_edt(~bt)
     if not bp.any():
         asd = float(max_radius_px)
+        dp = None
     else:
         dp = distance_transform_edt(~bp)
-        dt = distance_transform_edt(~bt)
         asd = float(0.5 * (dp[bt].mean() + dt[bp].mean()))
 
     rad = int(np.clip(round(asd * radius_multiplier), min_radius_px, max_radius_px))
-    yy, xx = np.ogrid[-rad : rad + 1, -rad : rad + 1]
-    struct = (xx * xx + yy * yy) <= (rad * rad)
-    fcer = binary_dilation(bt, structure=struct) | binary_dilation(bp, structure=struct)
+    fcer = (dt <= rad) if dp is None else ((dt <= rad) | (dp <= rad))
     return asd, fcer
 
 
@@ -103,6 +102,7 @@ def evaluate_fcer_metrics(
     threshold: float = 0.5,
     radius_multiplier: float = 1.0,
     num_ece_bins: int = 10,
+    precomputed_region: tuple[np.ndarray, list[float]] | None = None,
 ) -> dict[str, float]:
     """Evaluate Brier, NLL, ECE, and uncertainty error-ranking AUROC/AUPRC inside FCER."""
     p_arr = np.asarray(probs, dtype=np.float64)
@@ -111,9 +111,12 @@ def evaluate_fcer_metrics(
     if p_arr.shape != y_arr.shape or u_arr.shape != y_arr.shape or p_arr.ndim != 3:
         raise ValueError("probs, uncertainty, gt_masks must share 3D shape [N, H, W]")
 
-    region, asd_vals = _compute_fcer_region(
-        p_arr, y_arr, threshold=threshold, radius_multiplier=radius_multiplier
-    )
+    if precomputed_region is not None:
+        region, asd_vals = precomputed_region
+    else:
+        region, asd_vals = _compute_fcer_region(
+            p_arr, y_arr, threshold=threshold, radius_multiplier=radius_multiplier
+        )
 
     pf = np.clip(p_arr[region], 1e-6, 1.0 - 1e-6)
     uf = u_arr[region]
@@ -243,53 +246,40 @@ class DUDESDistillationLoss(nn.Module):
         return {"total": total, "prob_kl": prob_loss, "uq_l1": uq_loss}
 
 
-def fit_event_grouped_temperature_and_contract(
-    val_logits: np.ndarray,
-    val_targets: np.ndarray,
-    event_ids: Sequence[str],
-    *,
-    binding: dict[str, str],
-    val_paths: Sequence[Path],
-    student_uq: np.ndarray | None = None,
-    tau_iou: float = 0.5,
-    mask_threshold: float = 0.5,
-) -> dict[str, Any]:
-    """Fit temperature balancing events equally in FCER and bind to `wfd_calibration_fit_contract_v1`."""
-    logits = np.asarray(val_logits, dtype=np.float64)
-    targets = np.asarray(val_targets, dtype=bool)
-    if len(event_ids) != logits.shape[0]:
-        raise ValueError("event_ids length must match batch count of val_logits")
-
-    unique_events = sorted(set(event_ids))
-    logit_cut = math.log(mask_threshold / max(1e-6, 1.0 - mask_threshold))
-    event_masks = [
-        compute_asd_and_fcer_mask(logits[i] >= logit_cut, targets[i])[1] for i in range(logits.shape[0])
-    ]
-
-def _fit_grouped_temperature(
+def _build_event_patches(
     logits: np.ndarray,
     targets: np.ndarray,
     event_ids: Sequence[str],
     event_masks: Sequence[np.ndarray],
+) -> dict[str, list[tuple[np.ndarray, np.ndarray]]]:
+    ev_patches: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for idx, e_name in enumerate(event_ids):
+        reg = event_masks[idx]
+        if not reg.any():
+            continue
+        ev_patches.setdefault(str(e_name), []).append(
+            (np.asarray(logits[idx][reg], dtype=np.float64), targets[idx][reg].astype(np.float64))
+        )
+    return ev_patches
+
+
+def _fit_grouped_temperature(
+    ev_patches: dict[str, list[tuple[np.ndarray, np.ndarray]]],
     fit_events: Sequence[str],
 ) -> float:
-    allowed = set(fit_events)
-    if not allowed:
+    if not fit_events:
         return 1.0
 
     def grouped_nll(log_temp: float) -> float:
         temp = math.exp(log_temp)
         per_ev = []
         for ev in fit_events:
+            patches = ev_patches.get(ev)
+            if not patches:
+                continue
             ev_losses = []
-            for idx, e_name in enumerate(event_ids):
-                if e_name != ev:
-                    continue
-                reg = event_masks[idx]
-                if not reg.any():
-                    continue
-                z = logits[idx][reg] / temp
-                y = targets[idx][reg].astype(np.float64)
+            for z0, y in patches:
+                z = z0 / temp
                 ev_losses.append(float((np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z)))).mean()))
             if ev_losses:
                 per_ev.append(float(np.mean(ev_losses)))
@@ -304,8 +294,13 @@ def _populate_fcer_confidence_metrics(
     probs: np.ndarray,
     targets: np.ndarray,
     mask_threshold: float,
+    *,
+    precomputed_region: np.ndarray | None = None,
 ) -> None:
-    region, _ = _compute_fcer_region(probs, targets, threshold=mask_threshold)
+    if precomputed_region is not None:
+        region = precomputed_region
+    else:
+        region, _ = _compute_fcer_region(probs, targets, threshold=mask_threshold)
     certainty = 1.0 - _binary_entropy(probs) / math.log(2.0)
     certainty_fcer = certainty[region]
     metrics["min_calibrated_confidence"] = float(np.min(certainty_fcer))
@@ -336,11 +331,19 @@ def fit_event_grouped_temperature_and_contract(
     unique_events = sorted({str(e) for e in event_ids})
     event_strs = [str(e) for e in event_ids]
     logit_cut = math.log(mask_threshold / max(1e-6, 1.0 - mask_threshold))
-    event_masks = [
-        compute_asd_and_fcer_mask(logits[i] >= logit_cut, targets[i])[1] for i in range(logits.shape[0])
-    ]
+    base_pred = logits >= logit_cut
+    asd_and_masks = [compute_asd_and_fcer_mask(base_pred[i], targets[i]) for i in range(logits.shape[0])]
+    event_masks = [m for _, m in asd_and_masks]
+    region_stack = np.stack(event_masks, axis=0)
+    if not region_stack.any():
+        region_stack = np.ones_like(targets, dtype=bool)
+    pre_region: tuple[np.ndarray, list[float]] = (
+        region_stack,
+        [asd for asd, _ in asd_and_masks if math.isfinite(asd)],
+    )
+    ev_patches = _build_event_patches(logits, targets, event_strs, event_masks)
 
-    temp_star = _fit_grouped_temperature(logits, targets, event_strs, event_masks, unique_events)
+    temp_star = _fit_grouped_temperature(ev_patches, unique_events)
     probs_in_sample = 1.0 / (1.0 + np.exp(-np.clip(logits / temp_star, -40.0, 40.0)))
 
     oof_evaluated = len(unique_events) >= 2
@@ -351,7 +354,7 @@ def fit_event_grouped_temperature_and_contract(
         probs_oof = np.empty_like(logits, dtype=np.float64)
         for f_idx in range(n_folds):
             train_evs = [ev for ev in unique_events if fold_of_ev[ev] != f_idx]
-            temp_f = _fit_grouped_temperature(logits, targets, event_strs, event_masks, train_evs)
+            temp_f = _fit_grouped_temperature(ev_patches, train_evs)
             oof_fold_temps.append(temp_f)
             for idx, ev_name in enumerate(event_strs):
                 if fold_of_ev[ev_name] == f_idx:
@@ -360,23 +363,39 @@ def fit_event_grouped_temperature_and_contract(
     else:
         probs_eval = probs_in_sample
 
+    eval_pre = pre_region if np.array_equal(probs_eval >= mask_threshold, base_pred) else None
     uq_eval = (
         np.asarray(student_uq, dtype=np.float64)
         if student_uq is not None
         else _binary_entropy(probs_eval)
     )
-    metrics_cal = evaluate_fcer_metrics(probs_eval, uq_eval, targets, threshold=mask_threshold)
-    _populate_fcer_confidence_metrics(metrics_cal, probs_eval, targets, mask_threshold)
+    metrics_cal = evaluate_fcer_metrics(
+        probs_eval, uq_eval, targets, threshold=mask_threshold, precomputed_region=eval_pre
+    )
+    _populate_fcer_confidence_metrics(
+        metrics_cal,
+        probs_eval,
+        targets,
+        mask_threshold,
+        precomputed_region=eval_pre[0] if eval_pre is not None else None,
+    )
 
+    in_pre = pre_region if np.array_equal(probs_in_sample >= mask_threshold, base_pred) else None
     uq_in_sample = (
         np.asarray(student_uq, dtype=np.float64)
         if student_uq is not None
         else _binary_entropy(probs_in_sample)
     )
     metrics_in_sample = evaluate_fcer_metrics(
-        probs_in_sample, uq_in_sample, targets, threshold=mask_threshold
+        probs_in_sample, uq_in_sample, targets, threshold=mask_threshold, precomputed_region=in_pre
     )
-    _populate_fcer_confidence_metrics(metrics_in_sample, probs_in_sample, targets, mask_threshold)
+    _populate_fcer_confidence_metrics(
+        metrics_in_sample,
+        probs_in_sample,
+        targets,
+        mask_threshold,
+        precomputed_region=in_pre[0] if in_pre is not None else None,
+    )
 
     contract = fit_contract(
         binding,

@@ -101,8 +101,11 @@ def run_dudes_calibration(
     lr: float = 1e-3,
     batch_size: int = 4,
     seed: int = 42,
+    uq_target: str = "mi",
 ) -> dict[str, Any]:
     """Distill M-member ensemble [M, N, H, W] on TRAIN events -> calibrate/evaluate on disjoint HOLDOUT events."""
+    if uq_target not in {"mi", "total_entropy", "hybrid"}:
+        raise ValueError(f"Unsupported uq_target={uq_target!r}; expected mi|total_entropy|hybrid")
     torch.manual_seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -118,23 +121,34 @@ def run_dudes_calibration(
 
     # Compute teacher targets per-sample on CPU/GPU cleanly to avoid full-dataset OOM
     teacher_mean_all: list[np.ndarray] = []
-    teacher_uq_all: list[np.ndarray] = []
+    teacher_mi_all: list[np.ndarray] = []
+    teacher_target_uq_all: list[np.ndarray] = []
     fcer_masks_all: list[np.ndarray] = []
     with torch.no_grad():
         for i in range(y_bin.shape[0]):
             m_i = torch.from_numpy(ens_np[:, i : i + 1]).unsqueeze(2).to(device)  # [M, 1, 1, H, W]
-            p_i, uq_i = ensemble_predictive_uncertainty(m_i)
+            p_i, mi_i = ensemble_predictive_uncertainty(m_i)
+            p_c = p_i.clamp(1e-6, 1.0 - 1e-6)
+            ent_i = -(p_c * torch.log(p_c) + (1.0 - p_c) * torch.log1p(-p_c))
+            if uq_target == "mi":
+                t_uq_i = mi_i
+            elif uq_target == "total_entropy":
+                t_uq_i = ent_i
+            else:
+                t_uq_i = 0.5 * ent_i + 2.5 * mi_i
             p_np = p_i[0, 0].detach().cpu().numpy()
             teacher_mean_all.append(p_np.astype(np.float32))
-            teacher_uq_all.append(uq_i[0, 0].detach().cpu().numpy().astype(np.float32))
+            teacher_mi_all.append(mi_i[0, 0].detach().cpu().numpy().astype(np.float32))
+            teacher_target_uq_all.append(t_uq_i[0, 0].detach().cpu().numpy().astype(np.float32))
             fcer_masks_all.append(compute_asd_and_fcer_mask(p_np >= 0.5, y_bin[i])[1].astype(np.float32))
 
     teacher_mean_arr = np.stack(teacher_mean_all, axis=0)
-    teacher_uq_arr = np.stack(teacher_uq_all, axis=0)
+    teacher_mi_arr = np.stack(teacher_mi_all, axis=0)
+    teacher_target_uq_arr = np.stack(teacher_target_uq_all, axis=0)
     fcer_arr = np.stack(fcer_masks_all, axis=0)
 
     teacher_eval_fcer = evaluate_fcer_metrics(
-        teacher_mean_arr[eval_idx], teacher_uq_arr[eval_idx], y_bin[eval_idx]
+        teacher_mean_arr[eval_idx], teacher_mi_arr[eval_idx], y_bin[eval_idx]
     )
     teacher_entropy_fcer = evaluate_fcer_metrics(
         teacher_mean_arr[eval_idx], _binary_entropy(teacher_mean_arr[eval_idx]), y_bin[eval_idx]
@@ -143,7 +157,7 @@ def run_dudes_calibration(
     train_ds = TensorDataset(
         torch.from_numpy(student_in[train_idx]),
         torch.from_numpy(teacher_mean_arr[train_idx]).unsqueeze(1),
-        torch.from_numpy(teacher_uq_arr[train_idx]).unsqueeze(1),
+        torch.from_numpy(teacher_target_uq_arr[train_idx]).unsqueeze(1),
         torch.from_numpy(fcer_arr[train_idx]).unsqueeze(1),
     )
     eval_ds = TensorDataset(torch.from_numpy(student_in[eval_idx]))
@@ -226,6 +240,7 @@ def run_dudes_calibration(
     min_conf = float(fcer_m["min_calibrated_confidence"])
     report: dict[str, Any] = {
         "schema": "wfd_track3_fcer_dudes_report_v1",
+        "uq_target": uq_target,
         "split_disjoint": True,
         "train_events": train_events,
         "eval_events": eval_events,
@@ -252,6 +267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--epochs", type=int, default=15)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--synthetic-smoke", action="store_true")
+    parser.add_argument("--uq-target", choices=("mi", "total_entropy", "hybrid"), default="mi")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
@@ -291,6 +307,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         epochs=args.epochs,
         batch_size=args.batch_size,
         seed=args.seed,
+        uq_target=args.uq_target,
     )
     print(json.dumps(report, indent=2), flush=True)
     return 0
