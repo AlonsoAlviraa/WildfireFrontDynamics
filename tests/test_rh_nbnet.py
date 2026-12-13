@@ -372,3 +372,75 @@ def test_gofer_enriched_dataset_and_eval_tta_train_only_stats(tmp_path: Path) ->
     )
     rep = evaluate_gofer_val(model, val_ds, torch.device("cpu"), val_batch_size=2, tta_views=4)
     assert all(np.isfinite(float(v)) for v in rep["pooled_growth_iou"].values())
+
+
+def test_covariate_dropout_and_inference_control_override() -> None:
+    torch.manual_seed(17)
+    criterion = DecoupledRandersHurdleLoss()
+
+    # 1. 11ch model skips covariate_dropout safely even when > 0
+    m_11 = build_track1_model(
+        "rh_nbnet", in_channels=11, base_channels=16, eikonal_iters=8, covariate_dropout=0.5
+    )
+    assert isinstance(m_11, RandersHurdleNBNet)
+    x11 = torch.randn(2, 11, 24, 24)
+    cur = torch.zeros(2, 1, 24, 24)
+    cur[:, :, 10:14, 10:14] = 1.0
+    cand = torch.ones(2, 1, 24, 24) - cur
+    m_11.train()
+    torch.manual_seed(99)
+    p11_a = m_11(x11, cur, cand)["marginal_prob"]
+    torch.manual_seed(100)
+    m_11_copy = build_track1_model(
+        "rh_nbnet", in_channels=11, base_channels=16, eikonal_iters=8, covariate_dropout=0.0
+    )
+    m_11_copy.load_state_dict(m_11.state_dict())
+    m_11_copy.eval()
+    m_11.eval()
+    assert torch.allclose(m_11(x11, cur, cand)["marginal_prob"], m_11_copy(x11, cur, cand)["marginal_prob"])
+    assert torch.isfinite(p11_a).all()
+
+    # 2. 25ch covariate_dropout applies stochastic masking only in train() and keeps dormant zero-grad isolation
+    m_25 = build_track1_model(
+        "rh_nbnet",
+        in_channels=ENRICHED_IN_CHANNELS,
+        base_channels=16,
+        eikonal_iters=8,
+        weather_horizon_dim=WEATHER_HORIZON_DIM,
+        physics_feature_channels=ENRICHED_PHYSICS_CHANNELS,
+        covariate_dropout=0.5,
+    )
+    assert isinstance(m_25, RandersHurdleNBNet)
+    x25 = torch.randn(4, ENRICHED_IN_CHANNELS, 24, 24)
+    w = torch.randn(4, 2, 24, 24)
+    s = torch.randn(4, 2, 24, 24)
+    wh = torch.randn(4, 3, WEATHER_HORIZON_DIM)
+    cur4 = cur.repeat(2, 1, 1, 1)
+    cand4 = cand.repeat(2, 1, 1, 1)
+
+    m_25.train()
+    m_25.zero_grad()
+    out_dorm = m_25(x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh)
+    criterion(out_dorm, torch.zeros(4, 3, 24, 24), cand4)["total"].backward()
+    assert m_25.eikonal_param_head.weight.grad is not None
+    assert float(m_25.eikonal_param_head.weight.grad.abs().max()) == 0.0
+    assert m_25.vel_prior_scale.grad is None or float(m_25.vel_prior_scale.grad.abs()) == 0.0
+    assert m_25.slope_prior_scale.grad is None or float(m_25.slope_prior_scale.grad.abs()) == 0.0
+
+    # In eval(), covariate_dropout is inactive (deterministic) and control_mode_override switches cleanly
+    m_25.eval()
+    with torch.no_grad():
+        p_eval1 = m_25(x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh)["marginal_prob"]
+        p_eval2 = m_25(
+            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="none"
+        )["marginal_prob"]
+        p_const = m_25(
+            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="constant"
+        )["marginal_prob"]
+        p_shuf = m_25(
+            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="shuffled"
+        )["marginal_prob"]
+    assert torch.allclose(p_eval1, p_eval2, atol=1e-6)
+    assert not torch.allclose(p_eval1, p_const, atol=1e-5)
+    assert not torch.allclose(p_eval1, p_shuf, atol=1e-5)
+    assert m_25.spec.control_mode == "none"

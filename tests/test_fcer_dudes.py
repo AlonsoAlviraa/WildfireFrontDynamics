@@ -6,9 +6,13 @@ from pathlib import Path
 
 import numpy as np
 
-from scripts.train_track3_fcer_dudes import run_dudes_calibration
+from scripts.train_track3_fcer_dudes import _CompactStudentBackbone, run_dudes_calibration
 from wildfire_front.ml.calibration_fit_contract import require_cache_contract
-from wildfire_front.ml.fcer_dudes import compute_asd_and_fcer_mask, evaluate_fcer_metrics
+from wildfire_front.ml.fcer_dudes import (
+    compute_asd_and_fcer_mask,
+    evaluate_fcer_metrics,
+    fit_event_grouped_temperature_and_contract,
+)
 
 
 def test_fcer_band_and_dudes_calibration_contract(tmp_path: Path) -> None:
@@ -49,7 +53,45 @@ def test_fcer_band_and_dudes_calibration_contract(tmp_path: Path) -> None:
     assert report["split_disjoint"] is True
     assert set(report["train_events"]).isdisjoint(set(report["eval_events"]))
     assert report["breaks_legacy_0699_floor"] is True
-    fc = report["student_calibrated"]["fit_contract"]
-    assert float(report["student_calibrated"]["fcer_metrics"]["min_calibrated_confidence"]) < 0.45
+    assert "teacher_entropy_fcer" in report
+    sc = report["student_calibrated"]
+    assert sc["oof_evaluated"] is True
+    assert len(sc["oof_fold_temperatures"]) >= 2
+    fc = sc["fit_contract"]
+    assert float(sc["fcer_metrics"]["min_calibrated_confidence"]) < 0.45
+    assert "min_calibrated_prob" in sc["fcer_metrics"]
     cache = np.load(tmp_path / "cal_cache_contract.npz", allow_pickle=False)
     require_cache_contract(cache, fc)
+
+
+def test_oof_confidence_excludes_certain_background_and_residual_identity(tmp_path: Path) -> None:
+    import torch
+
+    # Crisp binary boundary (p=0.9999 inside, p=0.0001 outside) must have high certainty (> 0.9)
+    n, h, w = 4, 32, 32
+    gt = np.zeros((n, h, w), dtype=bool)
+    gt[:, 10:22, 10:22] = True
+    logits = np.where(gt, 9.2, -9.2).astype(np.float64)
+    blob = tmp_path / "val_crisp.npz"
+    np.savez_compressed(blob, logits=logits, targets=gt.astype(np.uint8))
+    cal = fit_event_grouped_temperature_and_contract(
+        logits,
+        gt,
+        ["ev_0", "ev_1", "ev_2", "ev_3"],
+        binding={
+            "product_id": "dudes_single_pass_v1",
+            "protocol_id": "test_oof_v2",
+            "model_sha256": "0" * 64,
+        },
+        val_paths=[blob],
+    )
+    assert cal["oof_evaluated"] is True
+    assert float(cal["fcer_metrics"]["min_calibrated_confidence"]) > 0.90
+    assert float(cal["fcer_metrics"]["fcer_abstain_fraction_045"]) == 0.0
+
+    # Zero-initialized residual backbone must start at exact primary logit x[:, -1:]
+    bb = _CompactStudentBackbone(in_ch=12, width=16)
+    x = torch.randn(2, 12, 16, 16)
+    with torch.no_grad():
+        out = bb(x)
+    assert torch.allclose(out, x[:, -1:], atol=1e-6)

@@ -695,6 +695,7 @@ def build_track1_model(
     control_mode: ControlMode = "none",
     weather_horizon_dim: int = 0,
     physics_feature_channels: tuple[int, ...] = (),
+    covariate_dropout: float = 0.0,
 ) -> torch.nn.Module:
     if arch == "rh_nbnet":
         return RandersHurdleNBNet(
@@ -705,6 +706,7 @@ def build_track1_model(
                 control_mode=control_mode,
                 weather_horizon_dim=weather_horizon_dim,
                 physics_feature_channels=physics_feature_channels,
+                covariate_dropout=covariate_dropout,
             )
         )
     if arch == "firegraph":
@@ -749,6 +751,7 @@ def evaluate_gofer_val(
     thresholds: Sequence[float] | None = None,
     val_batch_size: int = 8,
     tta_views: int = 1,
+    control_mode_override: ControlMode | None = None,
 ) -> dict[str, Any]:
     """Evaluate pooled GOFER VAL growth_iou on native uncropped resolutions with batched GPU forward passes."""
     del p_threshold
@@ -853,8 +856,11 @@ def evaluate_gofer_val(
                         feats_dev, cur_dev, cand_dev, wind_dev, op_idx, slope=slope_dev
                     )
                     extra_kw: dict[str, Any] = {}
-                    if wh_dev is not None and isinstance(model, RandersHurdleNBNet):
-                        extra_kw["weather_horizon"] = wh_dev
+                    if isinstance(model, RandersHurdleNBNet):
+                        if wh_dev is not None:
+                            extra_kw["weather_horizon"] = wh_dev
+                        if control_mode_override is not None:
+                            extra_kw["control_mode_override"] = control_mode_override
                     out = model(
                         f_v,
                         c_v,
@@ -957,6 +963,52 @@ def evaluate_gofer_val(
         model.train(was_training)
 
 
+def _evaluate_inference_controls(
+    model: torch.nn.Module,
+    val_ds: Sequence[dict[str, Any]] | GOFERHourlyDataset,
+    device: torch.device,
+    *,
+    eval_tta: int = 1,
+) -> dict[str, Any]:
+    """Run level-matched inference-only physics controls on identical frozen model weights."""
+    if not isinstance(model, RandersHurdleNBNet):
+        raise ValueError("Inference-only control_mode_override requires RandersHurdleNBNet")
+
+    def _run_for_tta(n_tta: int) -> dict[str, Any]:
+        by_mode: dict[str, Any] = {}
+        for ctrl in VALID_CONTROL_MODES:
+            res = evaluate_gofer_val(
+                model,
+                val_ds,
+                device,
+                val_batch_size=8,
+                tta_views=n_tta,
+                control_mode_override=ctrl,
+            )
+            iou = {str(h): float(res["pooled_growth_iou"][h]) for h in (1, 2, 3)}
+            by_mode[ctrl] = {
+                "pooled_growth_iou": iou,
+                "mean_growth_iou": float(np.mean([iou["1"], iou["2"], iou["3"]])),
+                "zero_pred_active_origins": {str(k): int(v) for k, v in res["zero_pred_active_origins"].items()},
+                "dormant_accuracy": {str(k): float(v) for k, v in res["dormant_accuracy"].items()},
+                "beats_dormant6_all_horizons": bool(res["beats_dormant6_all_horizons"]),
+            }
+        none_iou = by_mode["none"]["pooled_growth_iou"]
+        deltas = {
+            f"delta_none_minus_{ctrl}": {
+                h: round(none_iou[h] - by_mode[ctrl]["pooled_growth_iou"][h], 6) for h in ("1", "2", "3")
+            }
+            for ctrl in ("constant", "shuffled")
+        }
+        return {"modes": by_mode, "deltas": deltas}
+
+    payload: dict[str, Any] = {"single_view": _run_for_tta(1)}
+    if int(eval_tta) > 1:
+        payload["tta_views"] = int(eval_tta)
+        payload["tta"] = _run_for_tta(int(eval_tta))
+    return payload
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train Track 1 RH-NBNet / FireGraphNet")
     parser.add_argument("--data-root", type=Path, default=ROOT / "outputs" / "hourly_v1")
@@ -964,6 +1016,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_rh_nbnet_dev")
     parser.add_argument("--arch", choices=("rh_nbnet", "firegraph"), default="rh_nbnet")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
+    parser.add_argument("--covariate-dropout", type=float, default=0.0)
+    parser.add_argument("--run-inference-controls", action="store_true")
+    parser.add_argument("--eval-only-ckpt", type=Path, default=None)
     parser.add_argument("--epochs", type=int, default=8)
     parser.add_argument("--batch-size", type=int, default=8)
     parser.add_argument("--crop-size", type=int, default=96)
@@ -1003,7 +1058,54 @@ def main(argv: Sequence[str] | None = None) -> int:
         control_mode=args.control_mode,
         weather_horizon_dim=WEATHER_HORIZON_DIM if is_enriched else 0,
         physics_feature_channels=ENRICHED_PHYSICS_CHANNELS if is_enriched else (),
+        covariate_dropout=float(args.covariate_dropout),
     ).to(device)
+    if args.eval_only_ckpt is not None:
+        if not args.eval_only_ckpt.is_file():
+            raise FileNotFoundError(f"Missing eval checkpoint: {args.eval_only_ckpt}")
+        eval_ckpt = torch.load(args.eval_only_ckpt, map_location=device, weights_only=True)
+        ckpt_state = eval_ckpt["model"] if isinstance(eval_ckpt, dict) and "model" in eval_ckpt else eval_ckpt
+        model.load_state_dict(ckpt_state)
+        ckpt_cov = eval_ckpt.get("cov_stats") if isinstance(eval_ckpt, dict) else None
+        if is_enriched and ckpt_cov is None:
+            tmp_train = GOFERHourlyDataset(
+                args.data_root,
+                split="train",
+                max_cases=args.dry_run_max_cases,
+                crop_size=args.crop_size,
+                augment_d4=False,
+                seed=args.seed,
+                covariates_dir=args.covariates_dir,
+                cov_stats=None,
+            )
+            ckpt_cov = tmp_train.cov_stats
+        val_ds = GOFERHourlyDataset(
+            args.data_root,
+            split="val",
+            max_cases=args.dry_run_max_cases,
+            crop_size=None,
+            augment_d4=False,
+            seed=args.seed + 1,
+            covariates_dir=args.covariates_dir,
+            cov_stats=ckpt_cov,
+        )
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        inf_rep = {
+            "schema": "wfd_track1_inference_controls_v1",
+            "checkpoint_path": str(args.eval_only_ckpt),
+            "checkpoint_sha256": hashlib.sha256(args.eval_only_ckpt.read_bytes()).hexdigest(),
+            "in_channels": ENRICHED_IN_CHANNELS if is_enriched else 11,
+            "tta_views": int(args.eval_tta),
+            "test_evaluated": False,
+            "baseline_dormant6_val_iou": VAL_LEADER_GROWTH_IOU,
+            "inference_only_controls": _evaluate_inference_controls(
+                model, val_ds, device, eval_tta=int(args.eval_tta)
+            ),
+        }
+        inf_path = args.out_dir / "INFERENCE_CONTROLS_REPORT.json"
+        inf_path.write_text(json.dumps(inf_rep, indent=2, default=str) + "\n", encoding="utf-8")
+        print(json.dumps(inf_rep["inference_only_controls"], indent=2), flush=True)
+        return 0
     criterion = DecoupledRandersHurdleLoss()
     use_bf16 = device.type == "cuda"
     last_ckpt_path = args.out_dir / f"last_{args.arch}_{args.control_mode}.pt"
@@ -1245,6 +1347,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "schema": "wfd_track1_rh_nbnet_receipt_v1",
                 "arch": args.arch,
                 "control_mode": args.control_mode,
+                "covariate_dropout": float(args.covariate_dropout),
                 "in_channels": ENRICHED_IN_CHANNELS if is_enriched else 11,
                 "weather_horizon_dim": WEATHER_HORIZON_DIM if is_enriched else 0,
                 "cov_stats": train_ds.cov_stats,
@@ -1274,22 +1377,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             last_ckpt_path,
         )
 
-    if best_path.is_file() and rep_path.is_file() and args.eval_tta > 1:
+    if best_path.is_file() and rep_path.is_file() and (args.eval_tta > 1 or args.run_inference_controls):
         best_ckpt = torch.load(best_path, map_location=device, weights_only=True)
         model.load_state_dict(best_ckpt["model"])
-        tta_res = evaluate_gofer_val(
-            model, val_ds, device, val_batch_size=8, tta_views=args.eval_tta
-        )
         rep = json.loads(rep_path.read_text(encoding="utf-8"))
-        rep["best_val_tta_views"] = int(args.eval_tta)
-        rep["best_val_tta_metrics"] = tta_res
         rep["history"] = history
+        if args.eval_tta > 1:
+            tta_res = evaluate_gofer_val(
+                model, val_ds, device, val_batch_size=8, tta_views=args.eval_tta
+            )
+            rep["best_val_tta_views"] = int(args.eval_tta)
+            rep["best_val_tta_metrics"] = tta_res
+            print(
+                f"[Track1 {args.arch} ctrl={args.control_mode} TTA={args.eval_tta}] "
+                f"val_iou={tta_res['pooled_growth_iou']} zero_active={tta_res['zero_pred_active_origins']}",
+                flush=True,
+            )
+        if args.run_inference_controls and isinstance(model, RandersHurdleNBNet):
+            rep["inference_only_controls"] = _evaluate_inference_controls(
+                model, val_ds, device, eval_tta=int(args.eval_tta)
+            )
         rep_path.write_text(json.dumps(rep, indent=2, default=str) + "\n", encoding="utf-8")
-        print(
-            f"[Track1 {args.arch} ctrl={args.control_mode} TTA={args.eval_tta}] "
-            f"val_iou={tta_res['pooled_growth_iou']} zero_active={tta_res['zero_pred_active_origins']}",
-            flush=True,
-        )
     return 0
 
 

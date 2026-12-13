@@ -1,0 +1,17 @@
+{
+  "id": "alonsoalvira/wfd-k5-track1-v7-ablation",
+  "title": "wfd-k5-track1-v7-ablation",
+  "code_file": "run_k5_track1_v7_ablation.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "alonsoalvira/wfd-gofer-enriched-trainval-v1"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}

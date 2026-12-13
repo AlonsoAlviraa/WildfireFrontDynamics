@@ -22,6 +22,7 @@ if str(ROOT) not in sys.path:
 from wildfire_front.ml.fcer_dudes import (
     DUDESDistillationLoss,
     DUDESStudentWrapper,
+    _binary_entropy,
     compute_asd_and_fcer_mask,
     ensemble_predictive_uncertainty,
     evaluate_fcer_metrics,
@@ -78,9 +79,15 @@ class _CompactStudentBackbone(nn.Module):
             nn.SiLU(inplace=True),
             nn.Conv2d(width, 1, kernel_size=1),
         )
+        # Zero-init residual output so student starts at exact primary Track-2 logit (prevents Brier regression).
+        out_conv = self.net[-1]
+        assert isinstance(out_conv, nn.Conv2d)
+        nn.init.zeros_(out_conv.weight)
+        if out_conv.bias is not None:
+            nn.init.zeros_(out_conv.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        return x[:, -1:] + 0.25 * self.net(x)
 
 
 def run_dudes_calibration(
@@ -128,6 +135,9 @@ def run_dudes_calibration(
 
     teacher_eval_fcer = evaluate_fcer_metrics(
         teacher_mean_arr[eval_idx], teacher_uq_arr[eval_idx], y_bin[eval_idx]
+    )
+    teacher_entropy_fcer = evaluate_fcer_metrics(
+        teacher_mean_arr[eval_idx], _binary_entropy(teacher_mean_arr[eval_idx]), y_bin[eval_idx]
     )
 
     train_ds = TensorDataset(
@@ -221,6 +231,7 @@ def run_dudes_calibration(
         "eval_events": eval_events,
         "distill_loss": last_loss,
         "teacher_ensemble_fcer": teacher_eval_fcer,
+        "teacher_entropy_fcer": teacher_entropy_fcer,
         "student_raw_fcer": student_fcer_raw,
         "student_calibrated": cal_bundle,
         "teacher_vs_student_brier_delta": float(teacher_eval_fcer["fcer_brier"]) - float(fcer_m["fcer_brier"]),
