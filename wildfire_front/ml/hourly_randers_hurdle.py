@@ -22,6 +22,7 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
+from wildfire_front.ml.huygens_hj_levelset import DifferentiableHuygensLevelSet
 from wildfire_front.ml.physics_attention import (
     DirectionalAttentionBias,
     FireConditionedDualStreamGate,
@@ -82,6 +83,23 @@ class _ConvBlock(nn.Module):
             nn.GroupNorm(_group_count(out_ch), out_ch),
             nn.SiLU(inplace=True),
         )
+
+    def _propagate_pde(
+        self,
+        raw_params: torch.Tensor,
+        current_mask: torch.Tensor,
+        h_tuple: tuple[float, ...],
+        *,
+        burnable_fraction: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del burnable_fraction
+        arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
+        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+        return tsdf, {
+            "arrival_time": arrival_time,
+            "g_tensor": g_tensor,
+            "b_vec": b_vec,
+        }
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
@@ -176,6 +194,23 @@ class RandersHurdleNBNet(nn.Module):
         s_xy = self._apply_vector_control(s_xy, seed=seed + 17, control_mode=control_mode)
         return w_xy, s_xy
 
+    def _propagate_pde(
+        self,
+        raw_params: torch.Tensor,
+        current_mask: torch.Tensor,
+        h_tuple: tuple[float, ...],
+        *,
+        burnable_fraction: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del burnable_fraction
+        arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
+        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+        return tsdf, {
+            "arrival_time": arrival_time,
+            "g_tensor": g_tensor,
+            "b_vec": b_vec,
+        }
+
     def forward(
         self,
         features: torch.Tensor,
@@ -266,8 +301,7 @@ class RandersHurdleNBNet(nn.Module):
         )
         raw_eik = torch.cat((raw_eik[:, :3], drift), dim=1)
 
-        arrival_time, g_tensor, b_vec = self.eikonal(raw_eik, current_mask)
-        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+        tsdf, pde_aux = self._propagate_pde(raw_eik, current_mask, h_tuple)
 
         beta = torch.exp(self.log_beta).clamp(0.15, 6.0).to(dtype=tsdf.dtype, device=tsdf.device)
         spot_res = self.spec.max_spot_logit * torch.tanh(self.spot_head(d1))
@@ -310,16 +344,61 @@ class RandersHurdleNBNet(nn.Module):
         p_active = torch.sigmoid(hurdle_logits)
         marginal_prob = p_active.unsqueeze(-1).unsqueeze(-1) * cond_prob
 
-        return {
-            "arrival_time": arrival_time,
+        out: dict[str, torch.Tensor] = {
             "tsdf": tsdf,
             "cond_logits": cond_logits,
             "cond_prob": cond_prob,
             "hurdle_logits": hurdle_logits,
             "p_active": p_active,
             "marginal_prob": marginal_prob,
-            "g_tensor": g_tensor,
-            "b_vec": b_vec,
+        }
+        out.update(pde_aux)
+        return out
+
+
+class HJNarrowBandNet(RandersHurdleNBNet):
+    """Randers-Hurdle NBNet powered by DifferentiableHuygensLevelSet (up to 80:1 anisotropy)."""
+
+    def __init__(
+        self,
+        spec: RHNBNetSpec = RHNBNetSpec(),
+        *,
+        max_speed: float = 8.0,
+        min_back_ratio: float = 0.0125,
+        max_lb_ratio: float = 5.0,
+        cfl: float = 0.45,
+        max_substeps_per_interval: int = 40,
+    ) -> None:
+        super().__init__(spec)
+        del self.eikonal
+        self.huygens = DifferentiableHuygensLevelSet(
+            dx=spec.eikonal_dx,
+            max_speed=max_speed,
+            min_back_ratio=min_back_ratio,
+            max_lb_ratio=max_lb_ratio,
+            cfl=cfl,
+            max_substeps_per_interval=max_substeps_per_interval,
+            tsdf_tau=spec.tsdf_tau,
+        )
+
+    def _propagate_pde(
+        self,
+        raw_params: torch.Tensor,
+        current_mask: torch.Tensor,
+        h_tuple: tuple[float, ...],
+        *,
+        burnable_fraction: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        hj_out = self.huygens(
+            raw_params,
+            current_mask,
+            horizons=h_tuple,
+            burnable_fraction=burnable_fraction,
+        )
+        return hj_out["tsdf"], {
+            "r_head": hj_out["r_head"],
+            "r_back": hj_out["r_back"],
+            "r_flank": hj_out["r_flank"],
         }
 
 
@@ -373,6 +452,23 @@ class DecoupledRandersHurdleLoss(nn.Module):
         self.w_lovasz = w_lovasz
         self.w_marginal_bce = w_marginal_bce
         self.hurdle_pos_weight = float(hurdle_pos_weight)
+
+    def _propagate_pde(
+        self,
+        raw_params: torch.Tensor,
+        current_mask: torch.Tensor,
+        h_tuple: tuple[float, ...],
+        *,
+        burnable_fraction: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        del burnable_fraction
+        arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
+        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+        return tsdf, {
+            "arrival_time": arrival_time,
+            "g_tensor": g_tensor,
+            "b_vec": b_vec,
+        }
 
     def forward(
         self,
@@ -497,6 +593,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
 
 __all__ = [
     "DecoupledRandersHurdleLoss",
+    "HJNarrowBandNet",
     "RHNBNetSpec",
     "RandersHurdleNBNet",
     "soft_lovasz_hinge",

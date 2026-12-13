@@ -39,6 +39,7 @@ from wildfire_front.ml.hourly_firegraph import FireGraphNet, FireGraphNetSpec  #
 from wildfire_front.ml.hourly_front import features as causal_hourly_features  # noqa: E402
 from wildfire_front.ml.hourly_randers_hurdle import (  # noqa: E402
     DecoupledRandersHurdleLoss,
+    HJNarrowBandNet,
     RandersHurdleNBNet,
     RHNBNetSpec,
 )
@@ -709,6 +710,18 @@ def build_track1_model(
                 covariate_dropout=covariate_dropout,
             )
         )
+    if arch == "hj_nbnet":
+        return HJNarrowBandNet(
+            RHNBNetSpec(
+                in_channels=in_channels,
+                base_channels=base_channels,
+                eikonal_iters=eikonal_iters,
+                control_mode=control_mode,
+                weather_horizon_dim=weather_horizon_dim,
+                physics_feature_channels=physics_feature_channels,
+                covariate_dropout=covariate_dropout,
+            )
+        )
     if arch == "firegraph":
         return FireGraphNet(
             FireGraphNetSpec(
@@ -1014,7 +1027,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--data-root", type=Path, default=ROOT / "outputs" / "hourly_v1")
     parser.add_argument("--covariates-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_rh_nbnet_dev")
-    parser.add_argument("--arch", choices=("rh_nbnet", "firegraph"), default="rh_nbnet")
+    parser.add_argument("--arch", choices=("rh_nbnet", "hj_nbnet", "firegraph"), default="rh_nbnet")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
     parser.add_argument("--covariate-dropout", type=float, default=0.0)
     parser.add_argument("--run-inference-controls", action="store_true")
