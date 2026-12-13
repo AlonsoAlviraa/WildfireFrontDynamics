@@ -1,0 +1,177 @@
+"""Tests for PT-FireSprd v2.0 irregular sub-daily Iberian guards, Skadi terrain, and trainer."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from scripts.train_track1_pt_iberia import (
+    PT_SEALED_TEST_YEAR,
+    SkadiTerrainSampler,
+    assert_pt_split_sealed,
+)
+from scripts.train_track1_pt_iberia import main as pt_main
+
+
+def _write_synthetic_pt_case(
+    root: Path,
+    cid: str,
+    event: str,
+    split: str,
+    ts_in: list[str],
+    ts_tgt: list[str],
+    horizons: list[float],
+) -> dict[str, object]:
+    h, w = 64, 64
+    hist = np.zeros((2, h, w), dtype=bool)
+    hist[0, 28:35, 28:35] = True
+    hist[1, 26:37, 26:37] = True
+    tgts = np.zeros((len(horizons), h, w), dtype=bool)
+    for k in range(len(horizons)):
+        tgts[k, max(0, 24 - k) : min(h, 39 + k), max(0, 24 - k) : min(w, 40 + k)] = True
+    valid = np.ones((h, w), dtype=bool)
+    npz_path = root / f"{cid}.npz"
+    np.savez_compressed(
+        npz_path,
+        history=hist,
+        targets=tgts,
+        valid=valid,
+        history_gaps_hours=np.array([1.0, np.nan], dtype=np.float64),
+        horizons_hours=np.array(horizons, dtype=np.float64),
+        affine=np.array([100.0, 0.0, 95700.0, 0.0, -100.0, 189600.0], dtype=np.float64),
+        padding=np.zeros((2, 2), dtype=np.int64),
+        evaluation_targets=tgts,
+        evaluation_valid=valid,
+    )
+    gfs_dir = root / ("gfs_cache_v6_val" if split == "val" else "gfs_cache_v6")
+    gfs_dir.mkdir(parents=True, exist_ok=True)
+    weather = np.zeros((len(horizons), 8, 10), dtype=np.float32)
+    weather[:, :, 0] = 4.0
+    weather[:, :, 1] = -2.0
+    weather[:, :, 2] = 4.47
+    weather[:, :, 4] = 295.0
+    weather[:, :, 5] = 45.0
+    np.savez_compressed(
+        gfs_dir / f"{cid}.npz",
+        weather=weather,
+        horizons_hours=np.array(horizons, dtype=np.float64),
+        anchor_flat_index=np.arange(8, dtype=np.int64),
+    )
+    return {
+        "id": cid,
+        "event": event,
+        "incident_group": event,
+        "split": split,
+        "path": str(npz_path),
+        "input_times_naive": ts_in,
+        "target_times_naive": ts_tgt,
+    }
+
+
+def test_pt_sealed_2024_and_test_opened_guards(tmp_path: Path) -> None:
+    ds_dir = tmp_path / "pt_bad"
+    ds_dir.mkdir()
+    bad_payload = {
+        "test_contents_opened": True,
+        "events": [],
+        "cases": [],
+    }
+    (ds_dir / "DATASET.json").write_text(json.dumps(bad_payload), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        assert_pt_split_sealed(ds_dir)
+
+    sealed_payload = {
+        "test_contents_opened": False,
+        "events": [{"event": f"Ev_{PT_SEALED_TEST_YEAR}", "split": "train"}],
+        "cases": [],
+    }
+    (ds_dir / "DATASET.json").write_text(json.dumps(sealed_payload), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        assert_pt_split_sealed(ds_dir)
+
+    leak_payload = {
+        "test_contents_opened": False,
+        "events": [],
+        "cases": [
+            {"id": "c1", "event": "FireA", "split": "train", "input_times_naive": ["2022-08-01T14:00:00"]},
+            {"id": "c2", "event": "FireA", "split": "val", "input_times_naive": ["2022-08-01T16:00:00"]},
+        ],
+    }
+    (ds_dir / "DATASET.json").write_text(json.dumps(leak_payload), encoding="utf-8")
+    with pytest.raises(RuntimeError):
+        assert_pt_split_sealed(ds_dir)
+
+
+def test_skadi_sampler_real_portugal_tile_and_pt_train_smoke(tmp_path: Path) -> None:
+    skadi_dir = Path("data/external/hourly_pt_terrain_skadi")
+    if skadi_dir.is_dir():
+        sampler = SkadiTerrainSampler(skadi_dir)
+        elev, upslope = sampler.sample_grid(
+            np.array([100.0, 0.0, 95700.0, 0.0, -100.0, 189600.0], dtype=np.float64),
+            32,
+            32,
+        )
+        assert elev.shape == (32, 32)
+        assert upslope.shape == (2, 32, 32)
+        assert float(elev.max()) > 50.0
+
+    data_root = tmp_path / "pt_ds"
+    data_root.mkdir()
+    cases = [
+        _write_synthetic_pt_case(
+            data_root,
+            "TrA_1",
+            "TrA",
+            "train",
+            ["2020-08-01T14:00:00", "2020-08-01T15:00:00"],
+            ["2020-08-01T16:00:00", "2020-08-01T17:30:00"],
+            [1.0, 2.5],
+        ),
+        _write_synthetic_pt_case(
+            data_root,
+            "VaB_1",
+            "VaB",
+            "val",
+            ["2022-08-05T15:00:00", "2022-08-05T16:00:00"],
+            ["2022-08-05T17:30:00"],
+            [1.5],
+        ),
+    ]
+    manifest = {
+        "test_contents_opened": False,
+        "events": [{"event": "TrA", "split": "train"}, {"event": "VaB", "split": "val"}],
+        "cases": cases,
+    }
+    (data_root / "DATASET.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    for arch in ("rh_nbnet", "hj_nbnet"):
+        out_dir = tmp_path / f"out_{arch}"
+        rc = pt_main(
+            [
+                "--data-root",
+                str(data_root),
+                "--terrain-dir",
+                str(tmp_path / "no_terr"),
+                "--out-dir",
+                str(out_dir),
+                "--arch",
+                arch,
+                "--epochs",
+                "1",
+                "--batch-size",
+                "2",
+                "--crop-size",
+                "32",
+                "--base-channels",
+                "12",
+                "--run-inference-controls",
+            ]
+        )
+        assert rc == 0
+        rep = json.loads((out_dir / f"REPORT_pt_{arch}_none.json").read_text(encoding="utf-8"))
+        assert rep["test_evaluated"] is False
+        assert rep["sealed_test_year"] == 2024
+        assert set(rep["inference_controls"].keys()) == {"none", "constant", "shuffled"}
