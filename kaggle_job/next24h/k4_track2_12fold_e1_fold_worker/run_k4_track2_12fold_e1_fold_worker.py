@@ -12,7 +12,7 @@ import tarfile
 from pathlib import Path
 
 # Edit TARGET_FOLDS or set env WFD_TARGET_FOLDS="10,11" (~4.5-5.5h per fold on Kaggle T4; max ~2 folds inside 12h cap)
-TARGET_FOLDS = [11]
+TARGET_FOLDS = [10]
 
 BRANCH = "feat/colab-physics-ml-breakthrough-202612"
 REPO_URL = "https://github.com/AlonsoAlviraa/WildfireFrontDynamics.git"

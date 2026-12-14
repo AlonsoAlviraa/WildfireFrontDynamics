@@ -232,3 +232,92 @@ Scorecard: `docs/ML_LOOP_3WAY_SCORECARD.json`
 - **Hourly Track 1 baseline retained:** `dormant6_1h_val_v1` (`0.096221 / 0.103221 / 0.114498` +1/+2/+3 h VAL IoU) remains leader ahead of `ListNet` (`0.069924 / 0.097600 / 0.108421` TRAIN IoU). Differentiable joint U-Net roadmap + Colab notebooks ready (`colab/01_hourly_joint_train_val.ipynb`).
 - **Audited local Iberian datasets:** `La Estrella (2024450280)` (15 valid progression KMZ), `Polan (2025450463)` (6 KMZ), and `PT-FireSprd v2.0` (`L2`: 1,584 intervals with `duration_p > 0`, median `1.50 h`; 2024 sealed) documented in `docs/AUDIT_LA_ESTRELLA_POLAN_PT_V2_2026-12-06.md`.
 - **Google Colab training kit & validation:** Added `colab/00_preflight_subscription_and_env.ipynb`, `colab/01_hourly_joint_train_val.ipynb`, `colab/02_wsts_fold0_and_12fold_audited.ipynb`, and `tests/test_colab_notebooks.py`.
+
+---
+
+## 2026-12-08 Kaggle k1/k2 Harvest, Track 3 DUDES Breakthrough & k3/k4 Launch
+
+### Track 1 `k1` (`alonsoalvira/wfd-k1-track-1-v6-enriched-25ch`, `K1_EXIT=0`, `4.24h`, `test_evaluated=false`)
+Artifacts: `outputs/kaggle/k1_track1_v6_enriched_25ch/track1_v6_enriched/TRACK1_V6_ENRICHED_SUMMARY.json` and `*/REPORT_*.json`. Baseline `dormant6_1h_val_v1`: `0.096221 / 0.103221 / 0.114498` (+1/+2/+3h VAL IoU).
+
+| Run | Mode / Seed | Best Ep | 1-View VAL Mean IoU | 4-View TTA +1/+2/+3h IoU (Mean) | Outcome |
+|---|---|---|---|---|---|
+| `rh_nbnet_none_s42` | `none` / 42 | 16 | `0.114685` | `0.109132 / 0.122796 / 0.116949` (`0.116292`) | **PASS 3/3** vs `dormant6`; `beats_dormant6_all_horizons=true` |
+| `rh_nbnet_none_s1337` | `none` / 1337 | 13 | `0.117071` | `0.105828 / 0.120136 / 0.125340` (`0.117101`) | **PASS 3/3** vs `dormant6`; `beats_dormant6_all_horizons=true` |
+| `firegraph_none_s42` | `none` / 42 | 10 | `0.060302` | `0.050287 / 0.062146 / 0.061386` (`0.057940`) | **REJECTED** (`beats_dormant6_all_horizons=false`) |
+| `rh_nbnet_constant_s42` | `constant` / 42 | 17 | `0.107289` (`beats_dormant6=false`) | `0.110605 / 0.122676 / 0.128827` (`0.120703`) | 1-view degrades below `none`; rises only with 4-view TTA |
+| `rh_nbnet_shuffled_s42` | `shuffled` / 42 | 20 | `0.139700` | `0.139467 / 0.145983 / 0.150767` (`0.145406`) | **Control anomaly diagnosed** (see root cause below) |
+
+- **Verified Root Cause of `shuffled > constant > none`:** Verified across `wildfire_front/ml/hourly_randers_hurdle.py`, `physics_controls.py`, training curves, and checkpoint weight norms (`best_rh_nbnet_*.pt`):
+  1. `none_s42` (`ep20 train_loss=1.8466`) and `constant_s42` (`1.8227`) fit the 17 TRAIN fires tighter than `shuffled_s42` (`1.8629`), yet `shuffled_s42` generalizes higher on the 5 unseen VAL fires (`dormant_accuracy=[0.91, 0.92, 0.92]` vs `[0.88, 0.83, 0.84]` for `none_s42`).
+  2. During both training (`B=16`) and VAL evaluation (`B<=8`), `shuffled` applies 4 independent batch permutations across enriched channels `11..24` + `wind_xy` + `slope_xy` + `wh12`, acting as stochastic inter-fire covariate regularization: `wh12` hurdle weight RMS drops (`0.0457` vs `0.0582`/`0.0611` in `none`), `vel_prior_scale` halves (`0.0971` vs `0.1663`/`0.1387`), and capacity shifts to base geometry channels `0..10` (`stem_rms=0.0556` vs `0.0489`/`0.0496`).
+  3. **Rule:** No causal 25ch covariate benefit is claimed yet; Track 1 `v7` will compare `11ch`-only vs `25ch + covariate dropout` plus inference-only frozen-model controls. GOFER `2021` TEST remains **sealed** (`test_evaluated=false`).
+
+### Track 2 `v2` HF Backbones & Track 3 `FCER+DUDES` (`k2`: `alonsoalvira/wfd-k2-track-2-v2-hf-backbones-f0`, `K2_EXIT=0`, `6.07h`, `test_evaluated=false`)
+Artifacts: `outputs/kaggle/k2_track2_v2_hf_backbones_f0/K2_FOLD0_HF_SUMMARY.json` and `k2_fold0_hf/track3_fcer_dudes/TRACK3_FCER_DUDES_REPORT.json`.
+
+- **Track 2 Fold-0 VAL (`val_year=2020`, vs frozen `E1` ref `0.496135` AP):**
+  - `convnextv2_tiny.fcmae_ft_in22k_in1k`: `final_tta_val_ap=0.464209` (`F1=0.522032`, `IoU=0.353209`, `area_ratio=0.980187`, `best_epoch=12`, `clears_freeze_gate=true`).
+  - `convnext_small.fb_in22k_ft_in1k`: `final_tta_val_ap=0.457512` (`F1=0.515527`, `IoU=0.347280`, `area_ratio=0.920175`, `best_epoch=12`, `clears_freeze_gate=true`).
+  - `v2_ensemble_val` (`logit_mean`, `197` events): `micro_average_precision=0.471007` — confirms frozen **E1** (`0.496135` AP) stays champion.
+- **Track 3 `FCER + DUDES` (`split_disjoint=true`, 125 train / 82 eval 2020 events, `dudes_single_pass_v1`, `temp=1.127424`):**
+  - `teacher_ensemble_fcer`: `brier=0.042883`, `nll=0.161159`, `ece=0.009608`, `error_auroc=0.739918`, `error_auprc=0.155114`.
+  - `student_calibrated`: `brier=0.042140` (`delta=+0.000744`), `nll=0.154150`, **`ece=0.006054`**, **`error_auroc=0.868084`**, **`error_auprc=0.261217`**, **`breaks_legacy_0699_floor=true`**.
+
+### Queued Kaggle Follow-ups (`k3` & `k4`) — Harvested 2026-12-13
+- **`k3` (`alonsoalvira/wfd-k3-track2-v2-ablation-dudes-f0`, `COMPLETE`, `16,589s` / `4.61h`, `test_evaluated=false`, Fold-0 VAL `val_year=2020`):**
+  Artifacts: `outputs/kaggle/k3_track2_v2_ablation_dudes_f0/K3_FOLD0_ABLATION_DUDES_SUMMARY.json` and `k3_fold0_ablation/track3_fcer_dudes/TRACK3_FCER_DUDES_REPORT.json`.
+  - `resnet34d` (`rollout=1`): `final_tta_val_ap=0.467888` (`F1=0.519985`, `IoU=0.351338`, `area_ratio=1.030482`, `best_epoch=12`, `best_source=raw`, `clears_freeze_gate=true`).
+  - `convnext_tiny_rollout2` (`rollout=2`): `final_tta_val_ap=0.477692` (`F1=0.528341`, `IoU=0.359011`, `area_ratio=1.020004`, `best_epoch=12`, `best_source=ema`, `clears_freeze_gate=true`; lower than `run4 convnext_tiny` `rollout=1` at `0.484841`).
+  - `v2_ensemble_val` (`logit_mean`, `197` events): `micro_average_precision=0.488011` (`event_macro_ap=0.241124`, `F1=0.530871`, `IoU=0.361351`, `area_ratio=0.950086`) — frozen **E1** (`0.496135` AP) stays champion.
+  - **Track 3 `FCER+DUDES` (`split_disjoint=true`, 125/82 events, `temp=1.208279`):** `teacher_ensemble_fcer` (`brier=0.042205`, `nll=0.158274`, `ece=0.010373`, `error_auroc=0.781168`, `error_auprc=0.183734`); `student_calibrated` (`brier=0.044514`, `nll=0.162388`, `ece=0.006817`, `error_auroc=0.856625`, `error_auprc=0.256826`, `breaks_legacy_0699_floor=true`).
+- **`k4` (`alonsoalvira/wfd-k4-track2-12fold-e1-worker`, `COMPLETE`, `28,945s` / `8.04h`, Official Frozen 12-Fold `E1` `TARGET_FOLDS=[11]`, `train=[2020,2021]`, `val=2019`, `test_year=2018`):**
+  Artifacts: `outputs/kaggle/k4_track2_12fold_e1_worker/track2_12fold_e1/fold_11/` (JSON reports mirrored to `outputs/track2_12fold_e1/fold_11/`).
+  - `convnext_tiny`: VAL AP `0.296971` (`2019`, `best_epoch=12` EMA, `area_ratio=0.990421`) -> **TEST AP `0.473225`** (`2018`, `F1=0.507043`, `IoU=0.339623`, `area_ratio=1.269593`, `event_macro_ap=0.245367` across `172` events).
+  - `resnet18`: VAL AP `0.283427` (`2019`, `best_epoch=12` raw, `area_ratio=0.990421`) -> **TEST AP `0.470460`** (`2018`, `F1=0.511704`, `IoU=0.343819`, `area_ratio=1.282373`, `event_macro_ap=0.242943`).
+  - **Ensemble `E1` (`logit_mean`, `TTA=4`):** VAL AP `0.308705` (`2019`, `temp=1.044962`, `thr=0.876931`, `area_ratio=0.890805`) -> **TEST AP `0.488357`** (`2018`, `F1=0.521157`, `IoU=0.352409`, `area_ratio=1.185131`, `event_macro_ap=0.255199` across `172` events).
+  - **12-Fold `E1` Tally on Disk:** `2/12` completed (`Fold 0` = `0.602850` AP `2021` TEST; `Fold 11` = `0.488357` AP `2018` TEST); `Folds 1..10` pending Google Drive / Colab check.
+
+---
+
+## 2026-12-14 Overnight Harvest, Bug Fixes & Next-10h Campaign
+
+### Track 2 Official Frozen 12-Fold `E1` (`11/12` on Disk after `k4` Fold 0 Harvest)
+Artifacts: `outputs/kaggle/k4_fold0/`, mirrored reports in `outputs/track2_12fold_e1/fold_00/`, and 11-fold summary in `outputs/track2_12fold_e1/CAMPAIGN_12FOLD_SUMMARY_partial_disk.json` (`CAMPAIGN_12FOLD_SUMMARY.json` stays reserved for `12/12`).
+- **`k4` Fold 0 (`train=[2018, 2019]`, `val=2020`, `test_year=2021`):**
+  - `convnext_tiny`: `VAL AP = 0.481005` (`best_epoch=12` EMA, `area_ratio=1.014098`) -> **TEST AP `0.594334`** (`F1=0.588144`, `IoU=0.416575`, `area_ratio=1.278749`).
+  - `resnet18`: `VAL AP = 0.469164` (`best_epoch=12` raw, `area_ratio=1.010478`) -> **TEST AP `0.584994`** (`F1=0.585804`, `IoU=0.414231`, `area_ratio=1.207636`).
+  - **Ensemble `E1` (`logit_mean`, `TTA=4`):** `VAL AP = 0.487932` (`temp=1.014319`, `thr=0.844561`, `val_f1=0.534176`, `area_ratio=0.990093`) -> **TEST AP `0.604141`** (`F1=0.595799`, `IoU=0.424297`, `area_ratio=1.210584`, `event_macro_ap=0.337165` across `156` events).
+- **11-Fold Partial `E1` Summary (`folds [0..9, 11]`, missing `[10]`):**
+  - **Ensemble `E1` `mean_ap = 0.489630`** (`std_ap = 0.100038`, `mean_f1 = 0.513428`, `mean_iou = 0.348102`, `mean_area_ratio = 1.033252`).
+  - **Per-test-year mean AP:** `2018 = 0.485716`, `2019 = 0.316525`, `2020 = 0.493792`, `2021 = 0.604784`.
+  - **Single models (11/12):** `convnext_tiny = 0.481768`, `resnet18 = 0.467275`. (`beats_industry_0475=false` / `beats_sota_0478=false` strictly held until `Fold 10` finishes `12/12`).
+
+### Track 3 `FCER + DUDES v2.1` Total-Entropy Distillation (`outputs/colab_cli/iter1_track3_dudes_v2/ITER1_TRACK3_SUMMARY.json`, Colab `L4`)
+| Run | UQ Target | Teacher Brier | Student OOF Brier (Delta) | ECE | NLL | Error AUROC | Error AUPRC |
+|---|---|---|---|---|---|---|---|
+| `k2k3_4member_total_entropy` | `total_entropy` | `0.042730` | **`0.039845`** (`+0.002884`) | `0.005131` | `0.146676` | **`0.875758`** | `0.307630` |
+| `k2k3_4member_mi` | `mi` | `0.042730` | `0.040245` (`+0.002484`) | **`0.005039`** | `0.148175` | `0.839732` | `0.222935` |
+| `k2_total_entropy` | `total_entropy` | `0.042883` | `0.042007` (`+0.000876`) | `0.006401` | — | `0.869778` | `0.315745` |
+| `k2_mi` | `mi` | `0.042883` | `0.041908` (`+0.000975`) | — | — | `0.821869` | `0.204721` |
+| `k3_total_entropy` | `total_entropy` | `0.042205` | `0.044479` (`-0.002274`) | `0.006505` | `0.162944` | `0.857282` | **`0.317832`** |
+| `k3_mi` | `mi` | `0.042205` | `0.044293` (`-0.002088`) | `0.007418` | `0.163073` | `0.828016` | `0.220599` |
+
+### Track 1 `k5` `v7` Ablation & `HJ-NBNet v1 -> v2` (`outputs/kaggle/k5_track1_v7_ablation/track1_v7_ablation/TRACK1_V7_ABLATION_SUMMARY.json`, `test_evaluated=false`)
+- `rh_nbnet_11ch_geom_s42`: `0.104614 / 0.102164 / 0.090117` (`mean=0.098965`, `best_epoch=4`, `beats_dormant6_all_horizons=false`).
+- `rh_nbnet_11ch_geom_s1337`: `0.102814 / 0.113884 / 0.117584` (`mean=0.111428`, `best_epoch=17`, `beats_dormant6_all_horizons=true`).
+- `rh_nbnet_25ch_covdrop035_s42`: `0.129718 / 0.132630 / 0.129176` (`mean=0.130508` 4v-TTA, `best_epoch=20`); single-view `none` (`0.123905`) beats `shuffled` (`0.110393`).
+- **`rh_nbnet_25ch_covdrop050_s42` (winner):** `0.140221 / 0.144319 / 0.139823` (**`mean=0.141455`** 4v-TTA, `best_epoch=20`); single-view `none` (`0.135013`) beats `shuffled` (`0.118744`, delta `+0.015827 / +0.010140 / +0.022839`).
+- `rh_nbnet_25ch_covdrop050_s1337`: `0.131277 / 0.140745 / 0.144499` (`mean=0.138841` 4v-TTA, `best_epoch=18`); single-view `none` (`0.134655`) beats `shuffled` (`0.132149`, delta `+0.002959 / +0.000770 / +0.003790`).
+- **`HJ-NBNet v1 -> v2` (`af9870c`):** `HJ v1` (`covdrop=0.35`, Colab `L4`, `hj_v1_ep1_10_diagnostic.txt`) peaked at `ep=5` (`0.049579 / 0.055942 / 0.059997`) -> `ep=10` (`0.037640 / 0.051704 / 0.051719`) due to vanishing Eikonal gradients (`0.0354` vs `1.356`). Replaced in `af9870c` with smooth `tau*tanh` TSDF + $O(2)$-invariant `|drift|` coupling (`init_speed=2.0`, `max_speed=6.0`, `cfl=0.48`, `max_substeps=16`).
+
+### Code Fixes & Track 2 `v2 -> v2.1` Progression (`a4840a9`, `74f4ef6`, `a6490bf`)
+1. **`sincos_pairs_to_xy_vector` NaN gradient fix (`a4840a9`):** Replaced `sqrt(0.0)` with gradient-safe double-where in `wildfire_front/ml/physics_controls.py`, eliminating `0 * inf = NaN` backwards poisoning through `reliability_gate` in `bf16`, plus non-finite loss/grad guards in `scripts/train_track2_v2_smallfire.py`.
+2. **Track 2 `v2` Tversky+3x negative ablation & `v2.1` upgrade (`74f4ef6`):** With finite gradients verified (`fold0_val2020_v2` `L4` train loss `0.3859 -> 0.1454`), `Focal + 0.35*Tversky` (`max_weight=3.0`) reached `val_ap=0.424616` at `ep=12` (below `E1` `convnext_tiny` `0.484841`). Upgraded to `v2.1` (`--loss-mode bce_tsdf`, `bce_pos_weight=10.0`, `tsdf_weight=0.02`, mild `[0.75, 1.5]` pre-step `ch 39` weights, E1 `attention_heads=16, full_res_env_channels=24`).
+3. **PT-FireSprd Linux manifest path fix (`a6490bf`):** Normalized Windows backslashes (`DATASET.json`) in `scripts/train_track1_pt_iberia.py`.
+
+### Active ~10h Unattended GPU Suite Launched 2026-12-14
+1. **Kaggle `k4` (`alonsoalvira/wfd-k4-track2-12fold-e1-worker`):** `TARGET_FOLDS=[10]` (`train=[2020,2021], val=2018, test=2019`) — final 12th fold for official E1.
+2. **Kaggle `k6` (`alonsoalvira/wfd-k6-track1-hj-nbnet-v2`):** `HJ-NBNet v2` on GOFER 25ch (`covdrop=0.50`, `20` epochs, gated causal controls).
+3. **Colab CLI `L4` (`wfd_next10h_l4`):** Master runner (`Stage 2` Track 2 `v2.1` `bce_tsdf` + `physattn` -> `Stage 3` Track 1 `v7.2` `HJ v2` + `RH-NBNet covdrop=0.60/0.50`) + queued post-master watcher for `PT-FireSprd v2.0` (`6` configs, `2024` sealed).
+

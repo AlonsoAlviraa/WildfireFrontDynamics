@@ -1,0 +1,17 @@
+{
+  "id": "alonsoalvira/wfd-k6-track1-hj-nbnet-v2",
+  "title": "wfd-k6-track1-hj-nbnet-v2",
+  "code_file": "run_k6_track1_hj_nbnet_v2.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "machine_shape": "NvidiaTeslaT4",
+  "dataset_sources": [
+    "alonsoalvira/wfd-gofer-enriched-trainval-v1"
+  ],
+  "competition_sources": [],
+  "kernel_sources": []
+}
