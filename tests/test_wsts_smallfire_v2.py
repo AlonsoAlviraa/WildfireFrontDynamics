@@ -23,7 +23,11 @@ from wildfire_front.ml.wsts_smallfire_v2 import (
     observable_fire_size_weights,
     observable_size_bucket,
 )
-from wildfire_front.ml.wsts_utae_ar_physics import PhysicsGatedUTAEAR, spec_for_wsts_subset
+from wildfire_front.ml.wsts_utae_ar_physics import (
+    PhysicsGatedUTAEAR,
+    spec_for_wsts_subset,
+    wsts_bce_tsdf_loss,
+)
 
 
 def test_observable_weights_have_zero_future_target_leakage() -> None:
@@ -157,3 +161,39 @@ def test_zero_sincos_reliability_gate_finite_grads() -> None:
     for name, param in model.named_parameters():
         if param.grad is not None:
             assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
+
+
+def test_smallfire_bce_tsdf_mode_matches_unweighted_and_has_finite_grads() -> None:
+    x = torch.zeros(2, 2, 43, 32, 32, dtype=torch.float32)
+    x[0, -1, 39, :4, :4] = 1.0
+    x[1, -1, 39, :24, :24] = 1.0
+
+    logits = torch.randn(2, 1, 32, 32)
+    targets = (torch.rand(2, 1, 32, 32) > 0.85).float()
+    tsdf_p = torch.tanh(logits)
+    tsdf_t = torch.where(targets > 0.5, -1.0, 1.0)
+
+    unweighted = SmallFireAwareLoss(
+        loss_mode="bce_tsdf",
+        bce_pos_weight=10.0,
+        tsdf_weight=0.02,
+        min_sample_weight=1.0,
+        max_sample_weight=1.0,
+    )
+    loss_u = unweighted(logits, targets, observations=x, tsdf_pred=tsdf_p, tsdf_target=tsdf_t)
+    loss_ref = wsts_bce_tsdf_loss(logits, targets, pos_weight=10.0, tsdf_pred=tsdf_p, tsdf_target=tsdf_t, tsdf_weight=0.02)
+    assert torch.isclose(loss_u, loss_ref, atol=1e-5)
+
+    logits_g = logits.clone().requires_grad_(True)
+    mild = SmallFireAwareLoss(
+        loss_mode="bce_tsdf",
+        bce_pos_weight=10.0,
+        tsdf_weight=0.02,
+        min_sample_weight=0.75,
+        max_sample_weight=1.5,
+    )
+    loss_m = mild(logits_g, targets, observations=x, tsdf_pred=tsdf_p, tsdf_target=tsdf_t)
+    assert torch.isfinite(loss_m)
+    loss_m.backward()
+    assert logits_g.grad is not None
+    assert torch.isfinite(logits_g.grad).all()

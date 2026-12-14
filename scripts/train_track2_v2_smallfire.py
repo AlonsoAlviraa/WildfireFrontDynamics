@@ -207,11 +207,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--drop-path-rate", type=float, default=0.1)
     parser.add_argument("--use-physics-attention", action="store_true")
     parser.add_argument("--use-advection", action="store_true")
+    parser.add_argument("--loss-mode", choices=("focal_tversky", "bce_tsdf"), default="focal_tversky")
+    parser.add_argument("--bce-pos-weight", type=float, default=10.0)
     parser.add_argument("--tversky-weight", type=float, default=0.35)
     parser.add_argument("--tversky-alpha", type=float, default=0.35)
     parser.add_argument("--tversky-beta", type=float, default=0.65)
     parser.add_argument("--tsdf-weight", type=float, default=0.05)
     parser.add_argument("--size-pivot-pixels", type=float, default=500.0)
+    parser.add_argument("--min-sample-weight", type=float, default=0.4)
     parser.add_argument("--max-sample-weight", type=float, default=3.0)
     parser.add_argument("--eval-every", type=int, default=3)
     parser.add_argument("--eval-start", type=int, default=3)
@@ -311,11 +314,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     ).to(device)
     criterion = SmallFireAwareLoss(
+        loss_mode=args.loss_mode,
+        bce_pos_weight=float(args.bce_pos_weight),
         tversky_weight=float(args.tversky_weight),
         tversky_alpha=float(args.tversky_alpha),
         tversky_beta=float(args.tversky_beta),
         tsdf_weight=float(args.tsdf_weight),
         size_pivot_pixels=float(args.size_pivot_pixels),
+        min_sample_weight=float(args.min_sample_weight),
         max_sample_weight=float(args.max_sample_weight),
     )
 
@@ -480,6 +486,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "backbone": args.backbone,
         "feature_subset": args.feature_subset,
         "control_mode": args.control_mode,
+        "loss_mode": args.loss_mode,
+        "bce_pos_weight": float(args.bce_pos_weight),
+        "min_sample_weight": float(args.min_sample_weight),
+        "max_sample_weight": float(args.max_sample_weight),
+        "use_physics_attention": bool(args.use_physics_attention),
+        "use_advection": bool(args.use_advection),
         "train_years": train_years,
         "val_year": val_year,
         "sealed_test_year": WSTS_SEALED_TEST_YEAR,

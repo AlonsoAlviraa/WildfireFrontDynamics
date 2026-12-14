@@ -85,6 +85,8 @@ class SmallFireAwareLoss(nn.Module):
     def __init__(
         self,
         *,
+        loss_mode: str = "focal_tversky",
+        bce_pos_weight: float = 10.0,
         focal_alpha: float = 0.75,
         focal_gamma: float = 2.0,
         tversky_weight: float = 0.35,
@@ -97,6 +99,10 @@ class SmallFireAwareLoss(nn.Module):
         max_sample_weight: float = 3.0,
     ) -> None:
         super().__init__()
+        if loss_mode not in {"focal_tversky", "bce_tsdf"}:
+            raise ValueError(f"Unsupported loss_mode={loss_mode!r}; expected 'focal_tversky' or 'bce_tsdf'")
+        self.loss_mode = str(loss_mode)
+        self.bce_pos_weight = float(bce_pos_weight)
         self.focal_alpha = float(focal_alpha)
         self.focal_gamma = float(focal_gamma)
         self.tversky_weight = float(tversky_weight)
@@ -137,19 +143,26 @@ class SmallFireAwareLoss(nn.Module):
             tgt_f = targets[:, 0].float() if targets.ndim == 4 else targets.float()
             w_norm = sample_weights / sample_weights.sum().clamp_min(1e-6)
 
-            bce = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, reduction="none")
-            prob = torch.sigmoid(lg_f)
-            pt = prob * tgt_f + (1.0 - prob) * (1.0 - tgt_f)
-            alpha_t = torch.where(tgt_f > 0.5, self.focal_alpha, 1.0 - self.focal_alpha)
-            focal_per = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(self.focal_gamma) * bce).mean(dim=(-2, -1))
-            total = (w_norm * focal_per).sum()
+            if self.loss_mode == "bce_tsdf":
+                pw_t = torch.tensor([self.bce_pos_weight], device=lg_f.device, dtype=torch.float32)
+                bce_per = functional.binary_cross_entropy_with_logits(
+                    lg_f, tgt_f, pos_weight=pw_t, reduction="none"
+                ).mean(dim=(-2, -1))
+                total = (w_norm * bce_per).sum()
+            else:
+                bce = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, reduction="none")
+                prob = torch.sigmoid(lg_f)
+                pt = prob * tgt_f + (1.0 - prob) * (1.0 - tgt_f)
+                alpha_t = torch.where(tgt_f > 0.5, self.focal_alpha, 1.0 - self.focal_alpha)
+                focal_per = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(self.focal_gamma) * bce).mean(dim=(-2, -1))
+                total = (w_norm * focal_per).sum()
 
-            if self.tversky_weight > 0.0:
-                tp = (prob * tgt_f).sum(dim=(-2, -1))
-                fp = (prob * (1.0 - tgt_f)).sum(dim=(-2, -1))
-                fn = ((1.0 - prob) * tgt_f).sum(dim=(-2, -1))
-                tv = (tp + 1.0) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1.0)
-                total = total + self.tversky_weight * (w_norm * (1.0 - tv)).sum()
+                if self.tversky_weight > 0.0:
+                    tp = (prob * tgt_f).sum(dim=(-2, -1))
+                    fp = (prob * (1.0 - tgt_f)).sum(dim=(-2, -1))
+                    fn = ((1.0 - prob) * tgt_f).sum(dim=(-2, -1))
+                    tv = (tp + 1.0) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1.0)
+                    total = total + self.tversky_weight * (w_norm * (1.0 - tv)).sum()
 
             if tsdf_pred is not None and tsdf_target is not None and self.tsdf_weight > 0.0:
                 p_tsdf = tsdf_pred[:, 0].float() if tsdf_pred.ndim == 4 else tsdf_pred.float()
