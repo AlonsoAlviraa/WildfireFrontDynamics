@@ -134,3 +134,23 @@ def test_edt_fcer_mask_matches_binary_dilation_and_total_entropy_target(tmp_path
     )
     assert rep["uq_target"] == "total_entropy"
     assert np.isfinite(rep["student_calibrated"]["fcer_metrics"]["fcer_brier"])
+    assert rep["test_evaluated"] is False
+    assert rep["num_train_events"] >= 1
+    assert rep["num_eval_events"] >= 1
+    mm = rep["matched_masks"]
+    assert set(mm.keys()) == {"matched_teacher_fcer", "matched_gt_fixed_band_r6", "matched_union_fcer"}
+    for m_name, m_val in mm.items():
+        # Identical pixel denominator between teacher and student inside each matched mask
+        assert m_val["teacher_oof_metrics"]["fcer_pixels"] == m_val["student_oof_metrics"]["fcer_pixels"], m_name
+        assert m_val["matched_fcer_pixels"] == m_val["student_oof_metrics"]["fcer_pixels"], m_name
+    om = rep["omega_band_card_calibration"]
+    assert om["schema"] == "wfd_omega_band_l2_platt_v1"
+    assert np.isfinite(om["oof_card_brier"])
+
+    from wildfire_front.ml.fcer_dudes import dudes_card_to_ml_live_metrics
+
+    live_p = dudes_card_to_ml_live_metrics(
+        0.38, mean_entropy=0.41, member_disagreement=0.12, mean_margin=0.25, abstain_below=0.45
+    )
+    assert live_p["schema"] == "ml_live_metrics_v1"
+    assert live_p["abstain"] is True

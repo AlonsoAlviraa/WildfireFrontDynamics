@@ -444,3 +444,53 @@ def test_covariate_dropout_and_inference_control_override() -> None:
     assert not torch.allclose(p_eval1, p_const, atol=1e-5)
     assert not torch.allclose(p_eval1, p_shuf, atol=1e-5)
     assert m_25.spec.control_mode == "none"
+
+
+def test_wind_sign_downwind_and_neutral_constant_tta_seed() -> None:
+    # Verify Randers drift prior pushes downwind (-b_vec -> +wind direction), opposite old bug
+    from wildfire_front.ml.physics_controls import apply_physics_control
+
+    m_rh = build_track1_model(
+        "rh_nbnet", in_channels=11, base_channels=16, eikonal_iters=20, eikonal_solver_mode="selling20"
+    )
+    m_hj = build_track1_model("hj_nbnet", in_channels=11, base_channels=16, eikonal_iters=8)
+    assert m_rh._drift_prior_sign == -1.0
+    assert m_hj._drift_prior_sign == 1.0
+    m_rh.eval()
+
+    with torch.no_grad():
+        for p in m_rh.parameters():
+            p.zero_()
+        m_rh.vel_prior_scale.fill_(0.8)
+
+    x = torch.zeros(1, 11, 21, 21)
+    cur = torch.zeros(1, 1, 21, 21)
+    cur[:, :, 9:12, 9:12] = 1.0
+    cand = torch.ones(1, 1, 21, 21) - cur
+    w = torch.zeros(1, 2, 21, 21)
+    w[:, 0] = 2.0  # Wind blowing East (+x)
+
+    with torch.no_grad():
+        arr = m_rh(x, cur, cand, wind_xy=w)["arrival_time"][0, 0]
+    # Downwind east pixel must arrive strictly earlier than equidistant upwind west pixel
+    assert float(arr[10, 14]) < float(arr[10, 6])
+
+    # Batched neutral constant control zeroes identical-mean leakage completely
+    vec = torch.ones(4, 2, 8, 8) * 3.0
+    z_vec = apply_physics_control(vec, "constant", neutral_constant=True)
+    assert torch.all(z_vec == 0.0)
+
+    syn_val = [
+        {
+            "features": x[0],
+            "current": cur[0],
+            "candidate": cand[0],
+            "target_full": cur.repeat(1, 3, 1, 1)[0],
+            "wind_xy": w[0],
+            "orig_h": 21,
+            "orig_w": 21,
+        }
+    ]
+    rep = evaluate_gofer_val(m_rh, syn_val, torch.device("cpu"), val_batch_size=1, tta_views=4)
+    assert "dormant_guarded_iou" in rep
+    assert all(0.0 <= float(v) <= 1.0 for v in rep["dormant_guarded_iou"].values())

@@ -22,7 +22,11 @@ import torch
 from torch import nn
 from torch.nn import functional as functional
 
-from wildfire_front.ml.huygens_hj_levelset import DifferentiableHuygensLevelSet
+from wildfire_front.ml.huygens_hj_levelset import (
+    DifferentiableHuygensLevelSet,
+    propagate_huygens_levelset,
+    seed_mask_to_sdf,
+)
 from wildfire_front.ml.physics_attention import (
     DirectionalAttentionBias,
     FireConditionedDualStreamGate,
@@ -60,6 +64,7 @@ class RHNBNetSpec:
     control_mode: ControlMode = "none"
     weather_horizon_dim: int = 0
     physics_feature_channels: tuple[int, ...] = ()
+    eikonal_solver_mode: str = "compass8"
 
 
 def _rotate_vector_b1(vec: torch.Tensor, seed: int) -> torch.Tensor:
@@ -84,29 +89,15 @@ class _ConvBlock(nn.Module):
             nn.SiLU(inplace=True),
         )
 
-    def _propagate_pde(
-        self,
-        raw_params: torch.Tensor,
-        current_mask: torch.Tensor,
-        h_tuple: tuple[float, ...],
-        *,
-        burnable_fraction: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        del burnable_fraction
-        arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
-        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
-        return tsdf, {
-            "arrival_time": arrival_time,
-            "g_tensor": g_tensor,
-            "b_vec": b_vec,
-        }
-
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
 
 
 class RandersHurdleNBNet(nn.Module):
     """Joint differentiable multi-horizon (+1/+2/+3h) Randers-Finsler Hurdle network."""
+
+    # Randers b = -G^{-1} v points upwind, whereas Huygens drift u points downwind (+1.0)
+    _drift_prior_sign: float = -1.0
 
     def __init__(self, spec: RHNBNetSpec = RHNBNetSpec()) -> None:
         super().__init__()
@@ -135,6 +126,7 @@ class RandersHurdleNBNet(nn.Module):
             dx=spec.eikonal_dx,
             t_max=spec.eikonal_t_max,
             num_iters=spec.eikonal_iters,
+            solver_mode=spec.eikonal_solver_mode,
         )
 
         # Monotone TSDF -> conditional logit scale & bounded spotting residual per horizon
@@ -155,7 +147,12 @@ class RandersHurdleNBNet(nn.Module):
         )
 
     def _apply_vector_control(
-        self, vec: torch.Tensor, *, seed: int, control_mode: ControlMode | None = None
+        self,
+        vec: torch.Tensor,
+        *,
+        seed: int,
+        control_mode: ControlMode | None = None,
+        neutral_constant_ctrl: bool = False,
     ) -> torch.Tensor:
         mode = self.spec.control_mode if control_mode is None else control_mode
         if mode == "none":
@@ -164,7 +161,7 @@ class RandersHurdleNBNet(nn.Module):
             span = (vec.amax(dim=(-2, -1)) - vec.amin(dim=(-2, -1))).max()
             if bool((span < 1e-6).item()):
                 return _rotate_vector_b1(vec, seed)
-        return apply_physics_control(vec, mode, seed=seed)
+        return apply_physics_control(vec, mode, seed=seed, neutral_constant=neutral_constant_ctrl)
 
     def _derive_dir_vectors(
         self,
@@ -174,6 +171,7 @@ class RandersHurdleNBNet(nn.Module):
         seed: int,
         *,
         control_mode: ControlMode | None = None,
+        neutral_constant_ctrl: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, _, height, width = features.shape
         device, dtype = features.device, features.dtype
@@ -190,21 +188,25 @@ class RandersHurdleNBNet(nn.Module):
             s_xy = torch.zeros((batch, 2, height, width), device=device, dtype=dtype)
         else:
             s_xy = slope_xy
-        w_xy = self._apply_vector_control(w_xy, seed=seed, control_mode=control_mode)
-        s_xy = self._apply_vector_control(s_xy, seed=seed + 17, control_mode=control_mode)
+        w_xy = self._apply_vector_control(
+            w_xy, seed=seed, control_mode=control_mode, neutral_constant_ctrl=neutral_constant_ctrl
+        )
+        s_xy = self._apply_vector_control(
+            s_xy, seed=seed + 17, control_mode=control_mode, neutral_constant_ctrl=neutral_constant_ctrl
+        )
         return w_xy, s_xy
 
     def _propagate_pde(
         self,
         raw_params: torch.Tensor,
         current_mask: torch.Tensor,
-        h_tuple: tuple[float, ...],
+        horizons: tuple[float, ...] | torch.Tensor,
         *,
         burnable_fraction: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         del burnable_fraction
         arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
-        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
+        tsdf = arrival_time_to_tsdf(arrival_time, horizons, tau=self.spec.tsdf_tau)
         return tsdf, {
             "arrival_time": arrival_time,
             "g_tensor": g_tensor,
@@ -220,9 +222,10 @@ class RandersHurdleNBNet(nn.Module):
         wind_xy: torch.Tensor | None = None,
         slope_xy: torch.Tensor | None = None,
         weather_horizon: torch.Tensor | None = None,
-        horizons: tuple[float, ...] | list[float] | None = None,
+        horizons: tuple[float, ...] | list[float] | torch.Tensor | None = None,
         control_seed: int = 1337,
         control_mode_override: ControlMode | None = None,
+        neutral_constant_ctrl: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Compute arrival time, monotone multi-horizon TSDF, conditional q, hurdle p_act, and marginal p."""
         if features.ndim != 4:
@@ -232,13 +235,23 @@ class RandersHurdleNBNet(nn.Module):
         if candidate_mask.shape != current_mask.shape:
             raise ValueError("candidate_mask must match [B, 1, H, W]")
 
-        h_tuple = tuple(self.spec.horizons if horizons is None else horizons)
-        if len(h_tuple) != len(self.spec.horizons):
-            raise ValueError(f"Expected {len(self.spec.horizons)} horizons, got {len(h_tuple)}")
+        if isinstance(horizons, torch.Tensor):
+            h_spec: tuple[float, ...] | torch.Tensor = horizons
+            n_h_in = int(horizons.shape[1] if horizons.ndim == 2 else horizons.shape[0])
+        else:
+            h_spec = tuple(self.spec.horizons if horizons is None else horizons)
+            n_h_in = len(h_spec)
+        if n_h_in != len(self.spec.horizons):
+            raise ValueError(f"Expected {len(self.spec.horizons)} horizons, got {n_h_in}")
 
         eff_ctrl: ControlMode = self.spec.control_mode if control_mode_override is None else control_mode_override
         w_xy, s_xy = self._derive_dir_vectors(
-            features, wind_xy, slope_xy, control_seed, control_mode=eff_ctrl
+            features,
+            wind_xy,
+            slope_xy,
+            control_seed,
+            control_mode=eff_ctrl,
+            neutral_constant_ctrl=neutral_constant_ctrl,
         )
 
         feat_in = features
@@ -247,12 +260,18 @@ class RandersHurdleNBNet(nn.Module):
             if eff_ctrl != "none":
                 feat_in = features.clone()
                 feat_in[:, phys_idx] = apply_physics_control(
-                    feat_in[:, phys_idx], eff_ctrl, seed=control_seed + 43
+                    feat_in[:, phys_idx],
+                    eff_ctrl,
+                    seed=control_seed + 43,
+                    neutral_constant=neutral_constant_ctrl,
                 )
         elif eff_ctrl != "none" and features.shape[1] >= 7:
             feat_in = features.clone()
             feat_in[:, 5:7] = apply_physics_control(
-                feat_in[:, 5:7], eff_ctrl, seed=control_seed + 43
+                feat_in[:, 5:7],
+                eff_ctrl,
+                seed=control_seed + 43,
+                neutral_constant=neutral_constant_ctrl,
             )
 
         keep_sample: torch.Tensor | None = None
@@ -290,18 +309,20 @@ class RandersHurdleNBNet(nn.Module):
         raw_eik = self.eikonal_param_head(d1)
         if not self.spec.physics_feature_channels and eff_ctrl != "none":
             ctrl_drift = apply_physics_control(
-                raw_eik[:, 3:5], eff_ctrl, seed=control_seed + 31
+                raw_eik[:, 3:5],
+                eff_ctrl,
+                seed=control_seed + 31,
+                neutral_constant=neutral_constant_ctrl,
             )
         else:
             ctrl_drift = raw_eik[:, 3:5]
-        drift = (
-            ctrl_drift
-            + self.vel_prior_scale.clamp(0.0, 2.0) * w_xy
+        drift = ctrl_drift + self._drift_prior_sign * (
+            self.vel_prior_scale.clamp(0.0, 2.0) * w_xy
             + self.slope_prior_scale.clamp(-0.5, 2.0) * s_xy
         )
         raw_eik = torch.cat((raw_eik[:, :3], drift), dim=1)
 
-        tsdf, pde_aux = self._propagate_pde(raw_eik, current_mask, h_tuple)
+        tsdf, pde_aux = self._propagate_pde(raw_eik, current_mask, h_spec)
 
         beta = torch.exp(self.log_beta).clamp(0.15, 6.0).to(dtype=tsdf.dtype, device=tsdf.device)
         spot_res = self.spec.max_spot_logit * torch.tanh(self.spot_head(d1))
@@ -323,7 +344,7 @@ class RandersHurdleNBNet(nn.Module):
         b_pool = (b.detach() * band_b).sum(dim=(-2, -1)) / band_b.sum(dim=(-2, -1)).clamp_min(1.0)
         hurdle_parts = [b_pool, max_readiness, mean_readiness]
         if self.spec.weather_horizon_dim > 0:
-            exp_wh = len(h_tuple) * int(self.spec.weather_horizon_dim)
+            exp_wh = n_h_in * int(self.spec.weather_horizon_dim)
             if weather_horizon is None:
                 wh = torch.zeros((features.shape[0], exp_wh), device=b.device, dtype=b.dtype)
             else:
@@ -331,7 +352,9 @@ class RandersHurdleNBNet(nn.Module):
                 if wh.shape[1] != exp_wh:
                     raise ValueError(f"Expected weather_horizon flattened dim {exp_wh}, got {wh.shape[1]}")
             if eff_ctrl == "constant":
-                wh = apply_physics_control(wh, "constant", seed=control_seed + 53)
+                wh = apply_physics_control(
+                    wh, "constant", seed=control_seed + 53, neutral_constant=neutral_constant_ctrl
+                )
             elif eff_ctrl == "shuffled":
                 if wh.shape[0] > 1:
                     wh = apply_physics_control(wh, "shuffled", seed=control_seed + 53)
@@ -358,6 +381,8 @@ class RandersHurdleNBNet(nn.Module):
 
 class HJNarrowBandNet(RandersHurdleNBNet):
     """Randers-Hurdle NBNet powered by DifferentiableHuygensLevelSet (up to 80:1 anisotropy)."""
+
+    _drift_prior_sign: float = 1.0
 
     def __init__(
         self,
@@ -387,20 +412,64 @@ class HJNarrowBandNet(RandersHurdleNBNet):
         self,
         raw_params: torch.Tensor,
         current_mask: torch.Tensor,
-        h_tuple: tuple[float, ...],
+        horizons: tuple[float, ...] | torch.Tensor,
         *,
         burnable_fraction: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        hj_out = self.huygens(
-            raw_params,
-            current_mask,
-            horizons=h_tuple,
-            burnable_fraction=burnable_fraction,
+        if not isinstance(horizons, torch.Tensor):
+            hj_out = self.huygens(
+                raw_params,
+                current_mask,
+                horizons=horizons,
+                burnable_fraction=burnable_fraction,
+            )
+            return hj_out["tsdf"], {
+                "r_head": hj_out["r_head"],
+                "r_back": hj_out["r_back"],
+                "r_flank": hj_out["r_flank"],
+            }
+
+        # Support per-sample irregular continuous leads [B, 1] without collapsing batch to dt_h[0]
+        r_head, r_back, r_flank, ex, ey = self.huygens.projection(
+            raw_params, burnable_fraction=burnable_fraction
         )
-        return hj_out["tsdf"], {
-            "r_head": hj_out["r_head"],
-            "r_back": hj_out["r_back"],
-            "r_flank": hj_out["r_flank"],
+        phi_0 = seed_mask_to_sdf(current_mask, dx=self.huygens.dx, band_iters=32, inner_band_iters=8).to(
+            dtype=r_head.dtype
+        )
+        h_2d = horizons.reshape(raw_params.shape[0], -1)
+        if h_2d.shape[1] != 1:
+            return self.huygens(
+                raw_params,
+                current_mask,
+                horizons=tuple(float(v) for v in h_2d[0].tolist()),
+                burnable_fraction=burnable_fraction,
+            )["tsdf"], {"r_head": r_head, "r_back": r_back, "r_flank": r_flank}
+
+        tsdf_rows: list[torch.Tensor] = [torch.empty(0, device=raw_params.device)] * raw_params.shape[0]
+        dt_vals = [round(float(v), 5) for v in h_2d[:, 0].tolist()]
+        groups: dict[float, list[int]] = {}
+        for idx, dt_v in enumerate(dt_vals):
+            groups.setdefault(dt_v, []).append(idx)
+        for dt_v, idxs in groups.items():
+            tsdf_g = propagate_huygens_levelset(
+                phi_0[idxs],
+                r_head[idxs],
+                r_back[idxs],
+                r_flank[idxs],
+                ex[idxs],
+                ey[idxs],
+                horizons=(max(0.05, float(dt_v)),),
+                dx=self.huygens.dx,
+                cfl=self.huygens.cfl,
+                max_substeps_per_interval=self.huygens.max_substeps_per_interval,
+                tau=self.huygens.tsdf_tau,
+            )
+            for pos, orig_i in enumerate(idxs):
+                tsdf_rows[orig_i] = tsdf_g[pos]
+        return torch.stack(tsdf_rows, dim=0), {
+            "r_head": r_head,
+            "r_back": r_back,
+            "r_flank": r_flank,
         }
 
 
@@ -454,23 +523,6 @@ class DecoupledRandersHurdleLoss(nn.Module):
         self.w_lovasz = w_lovasz
         self.w_marginal_bce = w_marginal_bce
         self.hurdle_pos_weight = float(hurdle_pos_weight)
-
-    def _propagate_pde(
-        self,
-        raw_params: torch.Tensor,
-        current_mask: torch.Tensor,
-        h_tuple: tuple[float, ...],
-        *,
-        burnable_fraction: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
-        del burnable_fraction
-        arrival_time, g_tensor, b_vec = self.eikonal(raw_params, current_mask)
-        tsdf = arrival_time_to_tsdf(arrival_time, h_tuple, tau=self.spec.tsdf_tau)
-        return tsdf, {
-            "arrival_time": arrival_time,
-            "g_tensor": g_tensor,
-            "b_vec": b_vec,
-        }
 
     def forward(
         self,

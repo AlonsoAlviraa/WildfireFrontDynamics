@@ -592,3 +592,41 @@ def test_weak_ops_this_run_does_not_unlock(tmp_path: Path) -> None:
     data = json.loads(gate.read_text(encoding="utf-8"))
     assert data["field_unlock"] is False
     assert data["system_reliability"]["system_reliability_pass"] is False
+
+
+def test_this_run_reliability_gate_hashes_ml_live_metrics(tmp_path: Path) -> None:
+    """F-04: ml_live_metrics must flow through publish_decision_card into gate provenance."""
+    from wildfire_front.incident.pipeline import publish_decision_card
+
+    outbox = tmp_path / "outbox"
+    outbox.mkdir()
+    live_m = {
+        "schema": "ml_live_metrics_v1",
+        "confidence": 0.42,
+        "abstain": True,
+        "mean_entropy": 0.55,
+        "member_disagreement": 0.14,
+        "mean_margin": 0.19,
+        "calibrator_id": "omega_band_l2_platt_v1",
+    }
+    ops = {
+        "quality_grade": "A",
+        "speed_median_m_min": 5.2,
+        "n_frames_staged": 6,
+        "area_ha_max": 35,
+        "speed_vs_ref_ratio": 0.92,
+    }
+    publish_decision_card(
+        outbox,
+        "inc_f04",
+        ops,
+        n_frames=6,
+        include_ml_metrics=False,
+        ml_live_metrics=live_m,
+        open_metrics={"max_area_ha": 1000, "n_timeline_steps": 4},
+        decision_policy="field_ops",
+        write_this_run_gate=True,
+    )
+    gate_doc = json.loads((outbox / "reliability_gate_report.json").read_text(encoding="utf-8"))
+    assert isinstance(gate_doc["provenance"]["ml_live_hash"], str)
+    assert len(gate_doc["provenance"]["ml_live_hash"]) == 64

@@ -215,3 +215,79 @@ def test_gate2b_deduplicates_clusters_and_quarantines_2024(tmp_path: Path) -> No
     assert dev_map["pt_0"]["cv_fold"] == dev_map["med_dup_0"]["cv_fold"]
     assert dev_map["pt_1"]["cluster_id"] == dev_map["med_eff_1"]["cluster_id"]
     assert dev_map["pt_1"]["cv_fold"] == dev_map["med_eff_1"]["cv_fold"]
+
+
+def test_gate2a_corine_int32_crosswalk_and_7day_self_scar_guard(tmp_path: Path) -> None:
+    tf = from_origin(3000000.0, 2006400.0, 100.0, 100.0)
+    zafm = np.full((64, 64), 3, dtype=np.uint8)
+    zafm[20:35, 20:35] = 9
+    zafm_path = tmp_path / "zafm.tif"
+    _write_uint8_tif(zafm_path, zafm, tf)
+
+    # CORINE raster stored as uint16 code 311 (>255) must not overflow uint8 during reprojection
+    corine = np.full((64, 64), 311, dtype=np.uint16)
+    corine_path = tmp_path / "corine_u16.tif"
+    with rasterio.open(
+        corine_path,
+        "w",
+        driver="GTiff",
+        height=64,
+        width=64,
+        count=1,
+        dtype="uint16",
+        crs="EPSG:3035",
+        transform=tf,
+        nodata=0,
+    ) as dst:
+        dst.write(corine, 1)
+
+    ev_poly = box(3002500.0, 2002500.0, 3003500.0, 2003500.0)
+    # Self-scar 3 days BEFORE ignition falls inside 7-day uncertainty buffer -> must be repaired!
+    near_scar = box(3002000.0, 2002900.0, 3003600.0, 2004500.0)
+    scars_fp = tmp_path / "scars_near.geojson"
+    scars_fp.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": "EPSG:3035"}},
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"fire_date_utc": "2020-07-29T12:00:00Z"},
+                        "geometry": mapping(near_scar),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ev_fp = tmp_path / "ev_2020.geojson"
+    ev_fp.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "crs": {"type": "name", "properties": {"name": "EPSG:3035"}},
+                "features": [
+                    {
+                        "type": "Feature",
+                        "properties": {"event_id": "ev_2020", "ignition_utc": "2020-08-01T12:00:00Z"},
+                        "geometry": mapping(ev_poly),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    audit = run_gate2a_audit(
+        zafm_raster=zafm_path,
+        effis_scars=scars_fp,
+        events_geojson=ev_fp,
+        out_dir=tmp_path / "out_corine",
+        corine_archive=corine_path,
+        buffer_m=5000.0,
+    )
+    assert audit["total_leaked_px_repaired"] > 0
+    with rasterio.open(audit["events"][0]["out_raster"]) as src:
+        rep = src.read(1)
+    assert np.any(rep == 1)  # CORINE 311 -> forest fuel class 1 (not overflow 311%256=55!)
+    assert not np.any(rep == 55)

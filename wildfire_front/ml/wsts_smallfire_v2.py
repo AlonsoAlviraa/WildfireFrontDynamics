@@ -10,11 +10,12 @@ Addresses the two largest Track 2 gaps relative to E1:
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
 import torch
+from scipy.optimize import minimize
 from torch import nn
 from torch.nn import functional as functional
 
@@ -64,39 +65,43 @@ def observable_fire_size_weights(
     *,
     active_fire_channel: int = 39,
     pivot_pixels: float = 500.0,
+    empty_tile_weight: float = 1.0,
     min_weight: float = 0.4,
     max_weight: float = 3.0,
     normalize: bool = True,
 ) -> torch.Tensor:
-    """Compute inverse-sqrt small-fire sample weights from pre-step ch 39 counts only."""
+    """Compute inverse-sqrt small-fire weights from pre-step ch 39 counts, pinning empty tiles."""
     obs_px = observable_fire_size_pixels(
         observations, active_fire_channel=active_fire_channel
     )
     raw = torch.sqrt(float(pivot_pixels) / torch.clamp(obs_px, min=16.0))
     weights = torch.clamp(raw, min=float(min_weight), max=float(max_weight))
+    weights = torch.where(obs_px <= 0.5, torch.full_like(weights, float(empty_tile_weight)), weights)
     if normalize and weights.numel() > 0:
         weights = weights / weights.mean().clamp_min(1e-6)
     return weights
 
 
 class SmallFireAwareLoss(nn.Module):
-    """Per-sample observable-weighted Focal + Tversky + TSDF loss for WSTS v2."""
+    """Per-sample observable-weighted BCE+TSDF or Focal+Tversky+SoftDice loss for WSTS v2.2."""
 
     def __init__(
         self,
         *,
-        loss_mode: str = "focal_tversky",
+        loss_mode: str = "bce_tsdf",
         bce_pos_weight: float = 10.0,
         focal_alpha: float = 0.75,
         focal_gamma: float = 2.0,
-        tversky_weight: float = 0.35,
+        tversky_weight: float = 0.0,
         tversky_alpha: float = 0.35,
         tversky_beta: float = 0.65,
-        tsdf_weight: float = 0.05,
+        soft_dice_weight: float = 0.0,
+        tsdf_weight: float = 0.02,
         active_fire_channel: int = 39,
-        size_pivot_pixels: float = 500.0,
-        min_sample_weight: float = 0.4,
-        max_sample_weight: float = 3.0,
+        size_pivot_pixels: float = 75.0,
+        empty_tile_weight: float = 1.0,
+        min_sample_weight: float = 0.75,
+        max_sample_weight: float = 2.0,
     ) -> None:
         super().__init__()
         if loss_mode not in {"focal_tversky", "bce_tsdf"}:
@@ -108,9 +113,11 @@ class SmallFireAwareLoss(nn.Module):
         self.tversky_weight = float(tversky_weight)
         self.tversky_alpha = float(tversky_alpha)
         self.tversky_beta = float(tversky_beta)
+        self.soft_dice_weight = float(soft_dice_weight)
         self.tsdf_weight = float(tsdf_weight)
         self.active_fire_channel = int(active_fire_channel)
         self.size_pivot_pixels = float(size_pivot_pixels)
+        self.empty_tile_weight = float(empty_tile_weight)
         self.min_sample_weight = float(min_sample_weight)
         self.max_sample_weight = float(max_sample_weight)
 
@@ -130,6 +137,7 @@ class SmallFireAwareLoss(nn.Module):
                     observations,
                     active_fire_channel=self.active_fire_channel,
                     pivot_pixels=self.size_pivot_pixels,
+                    empty_tile_weight=self.empty_tile_weight,
                     min_weight=self.min_sample_weight,
                     max_weight=self.max_sample_weight,
                 ).to(device=logits.device)
@@ -142,6 +150,9 @@ class SmallFireAwareLoss(nn.Module):
             lg_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
             tgt_f = targets[:, 0].float() if targets.ndim == 4 else targets.float()
             w_norm = sample_weights / sample_weights.sum().clamp_min(1e-6)
+            prob = torch.sigmoid(lg_f)
+            has_pos = (tgt_f.sum(dim=(-2, -1)) > 0.5).to(dtype=lg_f.dtype)
+            pos_w_sum = (w_norm * has_pos).sum().clamp_min(1e-6)
 
             if self.loss_mode == "bce_tsdf":
                 pw_t = torch.tensor([self.bce_pos_weight], device=lg_f.device, dtype=torch.float32)
@@ -151,7 +162,6 @@ class SmallFireAwareLoss(nn.Module):
                 total = (w_norm * bce_per).sum()
             else:
                 bce = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, reduction="none")
-                prob = torch.sigmoid(lg_f)
                 pt = prob * tgt_f + (1.0 - prob) * (1.0 - tgt_f)
                 alpha_t = torch.where(tgt_f > 0.5, self.focal_alpha, 1.0 - self.focal_alpha)
                 focal_per = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(self.focal_gamma) * bce).mean(dim=(-2, -1))
@@ -162,7 +172,13 @@ class SmallFireAwareLoss(nn.Module):
                     fp = (prob * (1.0 - tgt_f)).sum(dim=(-2, -1))
                     fn = ((1.0 - prob) * tgt_f).sum(dim=(-2, -1))
                     tv = (tp + 1.0) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1.0)
-                    total = total + self.tversky_weight * (w_norm * (1.0 - tv)).sum()
+                    total = total + self.tversky_weight * ((w_norm * has_pos * (1.0 - tv)).sum() / pos_w_sum)
+
+            if self.soft_dice_weight > 0.0:
+                tp_d = (prob * tgt_f).sum(dim=(-2, -1))
+                den_d = (prob + tgt_f).sum(dim=(-2, -1))
+                dice = (2.0 * tp_d + 1.0) / (den_d + 1.0)
+                total = total + self.soft_dice_weight * ((w_norm * has_pos * (1.0 - dice)).sum() / pos_w_sum)
 
             if tsdf_pred is not None and tsdf_target is not None and self.tsdf_weight > 0.0:
                 p_tsdf = tsdf_pred[:, 0].float() if tsdf_pred.ndim == 4 else tsdf_pred.float()
@@ -340,10 +356,210 @@ def fit_observable_size_stratified_oof_calibration(
     }
 
 
+def make_hann_window_2d(tile_size: int) -> np.ndarray:
+    """Create strictly positive 2D cosine-Hann feathering weights [tile_size, tile_size]."""
+    n = int(tile_size)
+    axis = 0.5 * (1.0 - np.cos(2.0 * np.pi * (np.arange(n, dtype=np.float64) + 0.5) / float(n)))
+    w2d = np.outer(axis, axis)
+    return np.clip(w2d, 1e-3, 1.0).astype(np.float32)
+
+
+def _tile_starts(length: int, tile_size: int, stride: int) -> list[int]:
+    if length <= tile_size:
+        return [0]
+    starts = list(range(0, length - tile_size + 1, stride))
+    if starts[-1] != length - tile_size:
+        starts.append(length - tile_size)
+    return starts
+
+
+def evaluate_model_tiled_hann_overlap(
+    scene: torch.Tensor,
+    infer_tiles_fn: Callable[[torch.Tensor], np.ndarray],
+    *,
+    tile_size: int = 128,
+    tile_overlap: float = 0.5,
+    tile_batch_size: int = 64,
+    pad_value: float = 0.0,
+) -> np.ndarray:
+    """Run overlapping Hann-blended tiled inference on [1, T, C, H, W] -> full scene logits [H, W]."""
+    _, _, _, height, width = scene.shape
+    ts = int(tile_size)
+    pad_h = max(0, ts - height)
+    pad_w = max(0, ts - width)
+    work = functional.pad(scene[0], (0, pad_w, 0, pad_h), value=float(pad_value)) if (pad_h or pad_w) else scene[0]
+    _, _, h_work, w_work = work.shape
+
+    stride = ts if float(tile_overlap) <= 0.0 else max(1, int(round(ts * (1.0 - float(tile_overlap)))))
+    y_starts = _tile_starts(h_work, ts, stride)
+    x_starts = _tile_starts(w_work, ts, stride)
+    coords = [(top, left) for top in y_starts for left in x_starts]
+    win_2d = make_hann_window_2d(ts) if float(tile_overlap) > 0.0 else np.ones((ts, ts), dtype=np.float32)
+
+    accum = np.zeros((h_work, w_work), dtype=np.float64)
+    wsum = np.zeros((h_work, w_work), dtype=np.float64)
+    bs = max(1, int(tile_batch_size))
+    for s_idx in range(0, len(coords), bs):
+        chunk = coords[s_idx : s_idx + bs]
+        batch_t = torch.stack(
+            [work[:, :, top : top + ts, left : left + ts] for top, left in chunk], dim=0
+        ).contiguous()
+        tile_logits = infer_tiles_fn(batch_t)
+        for loc_i, (top, left) in enumerate(chunk):
+            accum[top : top + ts, left : left + ts] += tile_logits[loc_i].astype(np.float64) * win_2d
+            wsum[top : top + ts, left : left + ts] += win_2d
+    stitched = accum / np.maximum(wsum, 1e-6)
+    return stitched[:height, :width].astype(np.float32)
+
+
+def fit_affine_platt_and_sm_ef1(
+    sample_logits: Sequence[np.ndarray],
+    sample_targets: Sequence[np.ndarray],
+    sample_event_ids: Sequence[str],
+    *,
+    l2_reg: float = 1e-4,
+) -> dict[str, Any]:
+    """Fit VAL-only 2-param affine Platt (a, b) + EMQM & SM-EF1 thresholds (no TEST leakage)."""
+    logits = np.concatenate([np.asarray(x, dtype=np.float64).reshape(-1) for x in sample_logits])
+    targets = np.concatenate([(np.asarray(y, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64) for y in sample_targets])
+    if logits.size == 0 or targets.sum() == 0:
+        return {
+            "schema": "wfd_wsts_affine_platt_sm_ef1_v1",
+            "scale_a": 1.0,
+            "bias_b": 0.0,
+            "tau_emqm": 0.5,
+            "tau_sm_ef1": 0.5,
+            "val_area_ratio_raw_05": 1.0,
+            "val_area_ratio_emqm": 1.0,
+            "val_area_ratio_sm_ef1": 1.0,
+            "val_macro_f1_raw_05": 0.0,
+            "val_macro_f1_emqm": 0.0,
+            "val_macro_f1_sm_ef1": 0.0,
+            "val_micro_f1_sm_ef1": 0.0,
+            "val_ece_raw": 0.0,
+            "val_ece_platt": 0.0,
+        }
+
+    p_raw = 1.0 / (1.0 + np.exp(-np.clip(logits, -40.0, 40.0)))
+
+    def nll_ab(params: np.ndarray) -> float:
+        a, b = float(params[0]), float(params[1])
+        z = a * logits + b
+        loss = np.maximum(z, 0.0) - z * targets + np.log1p(np.exp(-np.abs(z)))
+        return float(loss.mean() + float(l2_reg) * ((a - 1.0) ** 2 + b * b))
+
+    res = minimize(nll_ab, np.array([1.0, 0.0]), bounds=[(0.1, 10.0), (-12.0, 12.0)], method="L-BFGS-B")
+    a_star, b_star = float(res.x[0]), float(res.x[1])
+    p_cal = 1.0 / (1.0 + np.exp(-np.clip(a_star * logits + b_star, -40.0, 40.0)))
+
+    ev_probs: dict[str, list[np.ndarray]] = {}
+    ev_raws: dict[str, list[np.ndarray]] = {}
+    ev_tgts: dict[str, list[np.ndarray]] = {}
+    for lg_i, tg_i, ev in zip(sample_logits, sample_targets, sample_event_ids, strict=True):
+        l_f = np.asarray(lg_i, dtype=np.float64).reshape(-1)
+        t_f = np.asarray(tg_i, dtype=np.float64).reshape(-1) > 0.5
+        p_i = 1.0 / (1.0 + np.exp(-np.clip(a_star * l_f + b_star, -40.0, 40.0)))
+        ev_k = str(ev)
+        ev_raws.setdefault(ev_k, []).append(l_f)
+        ev_probs.setdefault(ev_k, []).append(p_i)
+        ev_tgts.setdefault(ev_k, []).append(t_f)
+    ev_pairs = [
+        (np.concatenate(ev_probs[e]), np.concatenate(ev_tgts[e]))
+        for e in sorted(ev_probs)
+        if np.concatenate(ev_tgts[e]).any()
+    ]
+
+    pos_tot = float(targets.sum())
+    target_mass = float(p_cal.sum())
+    taus = np.unique(
+        np.concatenate(
+            (
+                np.linspace(0.05, 0.90, 86),
+                np.quantile(
+                    p_cal,
+                    np.clip(1.0 - (pos_tot / logits.size) * np.linspace(0.7, 1.3, 21), 1e-4, 1.0 - 1e-4),
+                ),
+            )
+        )
+    )
+    best_emqm = (float("inf"), 0.5, 0.0, 1.0)
+    best_sm = (-1.0, 0.5, 0.0, 0.0, 1.0)
+
+    def _eval_tau(prob_vec: np.ndarray, tau: float) -> tuple[float, float, float]:
+        pr = prob_vec >= tau
+        tp = float(np.logical_and(pr, targets > 0.5).sum())
+        pred_a = float(pr.sum())
+        micro_f1 = (2.0 * tp) / max(1.0, pred_a + pos_tot)
+        ar = pred_a / max(1.0, pos_tot)
+        return micro_f1, ar, pred_a
+
+    for tau in taus:
+        tau_f = float(tau)
+        micro_f1, ar, pred_a = _eval_tau(p_cal, tau_f)
+        ev_f1s = []
+        for ep, et in ev_pairs:
+            pr_e = ep >= tau_f
+            tp_e = float(np.logical_and(pr_e, et).sum())
+            ev_f1s.append((2.0 * tp_e) / max(1.0, float(pr_e.sum()) + float(et.sum())))
+        macro_f1 = float(np.mean(ev_f1s)) if ev_f1s else micro_f1
+        mass_err = abs(pred_a - target_mass)
+        if mass_err < best_emqm[0]:
+            best_emqm = (mass_err, tau_f, macro_f1, ar)
+        if 0.85 <= ar <= 1.15 and macro_f1 > best_sm[0]:
+            best_sm = (macro_f1, tau_f, macro_f1, micro_f1, ar)
+
+    if best_sm[0] < 0.0:
+        _, tau_f1, mac_f1, mic_f1, ar_s = max(
+            (
+                (
+                    -abs(_eval_tau(p_cal, float(t))[1] - 1.0),
+                    float(t),
+                    _eval_tau(p_cal, float(t))[0],
+                    _eval_tau(p_cal, float(t))[0],
+                    _eval_tau(p_cal, float(t))[1],
+                )
+                for t in taus
+            ),
+            key=lambda row: row[0],
+        )
+    else:
+        _, tau_f1, mac_f1, mic_f1, ar_s = best_sm
+
+    _, raw_ar05, _ = _eval_tau(p_raw, 0.5)
+    raw_f1s_ev = []
+    for e in sorted(ev_raws):
+        t_e = np.concatenate(ev_tgts[e])
+        if not t_e.any():
+            continue
+        pr_r = np.concatenate(ev_raws[e]) >= 0.0
+        tp_r = float(np.logical_and(pr_r, t_e).sum())
+        raw_f1s_ev.append((2.0 * tp_r) / max(1.0, float(pr_r.sum()) + float(t_e.sum())))
+
+    return {
+        "schema": "wfd_wsts_affine_platt_sm_ef1_v1",
+        "scale_a": a_star,
+        "bias_b": b_star,
+        "tau_emqm": best_emqm[1],
+        "tau_sm_ef1": tau_f1,
+        "val_area_ratio_raw_05": raw_ar05,
+        "val_area_ratio_emqm": best_emqm[3],
+        "val_area_ratio_sm_ef1": ar_s,
+        "val_macro_f1_raw_05": float(np.mean(raw_f1s_ev)) if raw_f1s_ev else 0.0,
+        "val_macro_f1_emqm": best_emqm[2],
+        "val_macro_f1_sm_ef1": mac_f1,
+        "val_micro_f1_sm_ef1": mic_f1,
+        "val_ece_raw": _binary_ece(p_raw, targets),
+        "val_ece_platt": _binary_ece(p_cal, targets),
+    }
+
+
 __all__ = [
     "SIZE_BUCKET_NAMES",
     "SmallFireAwareLoss",
+    "evaluate_model_tiled_hann_overlap",
+    "fit_affine_platt_and_sm_ef1",
     "fit_observable_size_stratified_oof_calibration",
+    "make_hann_window_2d",
     "observable_fire_size_pixels",
     "observable_fire_size_weights",
     "observable_size_bucket",

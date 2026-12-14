@@ -24,6 +24,7 @@ def apply_physics_control(
     mode: ControlMode,
     *,
     seed: int = 1337,
+    neutral_constant: bool = False,
 ) -> torch.Tensor:
     """Apply matched control transformation to directional/physical tensor inputs.
 
@@ -45,8 +46,8 @@ def apply_physics_control(
     if vector_field.shape[0] == 0:
         return vector_field
     if mode == "constant":
-        if vector_field.shape[0] <= 1:
-            # At B=1 eval, batch mean equals the sample's own wind; replace with fixed neutral zero vector
+        if neutral_constant or vector_field.shape[0] <= 1:
+            # Neutral zero baseline prevents fire-level climate leakage through batch-mean collapse
             return torch.zeros_like(vector_field)
         reduce_dims = (0, *range(2, vector_field.ndim)) if vector_field.ndim >= 2 else (0,)
         mean_val = vector_field.mean(dim=reduce_dims, keepdim=True)

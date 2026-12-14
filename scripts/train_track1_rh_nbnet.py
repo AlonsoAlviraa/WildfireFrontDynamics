@@ -697,6 +697,7 @@ def build_track1_model(
     weather_horizon_dim: int = 0,
     physics_feature_channels: tuple[int, ...] = (),
     covariate_dropout: float = 0.0,
+    eikonal_solver_mode: str = "compass8",
 ) -> torch.nn.Module:
     if arch == "rh_nbnet":
         return RandersHurdleNBNet(
@@ -708,6 +709,7 @@ def build_track1_model(
                 weather_horizon_dim=weather_horizon_dim,
                 physics_feature_channels=physics_feature_channels,
                 covariate_dropout=covariate_dropout,
+                eikonal_solver_mode=eikonal_solver_mode,
             )
         )
     if arch == "hj_nbnet":
@@ -874,13 +876,20 @@ def evaluate_gofer_val(
                             extra_kw["weather_horizon"] = wh_dev
                         if control_mode_override is not None:
                             extra_kw["control_mode_override"] = control_mode_override
+                        eff_eval_ctrl = (
+                            control_mode_override
+                            if control_mode_override is not None
+                            else model.spec.control_mode
+                        )
+                        if eff_eval_ctrl == "constant":
+                            extra_kw["neutral_constant_ctrl"] = True
                     out = model(
                         f_v,
                         c_v,
                         ca_v,
                         wind_xy=w_v,
                         slope_xy=s_v,
-                        control_seed=1337 + chunk_idx + op_idx,
+                        control_seed=1337 + chunk_idx,
                         **extra_kw,
                     )
                     p_v = out["marginal_prob"].float()
@@ -959,8 +968,20 @@ def evaluate_gofer_val(
             )
             dormant_fp_pixels[h_hr] = st_best["dormant_fp_px"][h_hr]
 
+        dormant_guarded_iou: dict[int, float] = {}
+        for h_hr in (1, 2, 3):
+            best_g_iou = 0.0
+            for thr in thr_list:
+                st_t = stats[thr]
+                d_tot_t = st_t["dormant_total"][h_hr]
+                d_acc_t = float(st_t["dormant_correct"][h_hr] / d_tot_t) if d_tot_t > 0 else 1.0
+                if d_acc_t >= 0.85 and st_t["union"][h_hr] > 0:
+                    best_g_iou = max(best_g_iou, float(st_t["inter"][h_hr] / st_t["union"][h_hr]))
+            dormant_guarded_iou[h_hr] = best_g_iou
+
         return {
             "pooled_growth_iou": pooled_iou,
+            "dormant_guarded_iou": dormant_guarded_iou,
             "mean_case_growth_iou": mean_case_iou,
             "active_origins": active_origins,
             "zero_pred_active_origins": zero_pred_active,
@@ -1028,6 +1049,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--covariates-dir", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_rh_nbnet_dev")
     parser.add_argument("--arch", choices=("rh_nbnet", "hj_nbnet", "firegraph"), default="rh_nbnet")
+    parser.add_argument("--eikonal-solver", choices=("compass8", "selling20"), default="compass8")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
     parser.add_argument("--covariate-dropout", type=float, default=0.0)
     parser.add_argument("--run-inference-controls", action="store_true")
@@ -1072,6 +1094,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         weather_horizon_dim=WEATHER_HORIZON_DIM if is_enriched else 0,
         physics_feature_channels=ENRICHED_PHYSICS_CHANNELS if is_enriched else (),
         covariate_dropout=float(args.covariate_dropout),
+        eikonal_solver_mode=args.eikonal_solver,
     ).to(device)
     if args.eval_only_ckpt is not None:
         if not args.eval_only_ckpt.is_file():
@@ -1359,6 +1382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             receipt = {
                 "schema": "wfd_track1_rh_nbnet_receipt_v1",
                 "arch": args.arch,
+                "eikonal_solver": args.eikonal_solver,
                 "control_mode": args.control_mode,
                 "covariate_dropout": float(args.covariate_dropout),
                 "in_channels": ENRICHED_IN_CHANNELS if is_enriched else 11,

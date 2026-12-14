@@ -11,7 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from shapely.ops import transform as shapely_transform
 
 def _parse_utc(ts: str) -> datetime:
     dt = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _load_geojson_features(path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -49,6 +49,35 @@ def _reproject_geom(geom: Any, src_crs: Any, dst_crs: Any) -> Any:
     return shapely_transform(tx, geom)
 
 
+# Dynamic World (0..8) & CORINE CLC (100..523) crosswalk tables to fuel codes (<=10)
+_DW_TO_FUEL: dict[int, int] = {0: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7, 8: 8}
+_CORINE_TO_FUEL: dict[int, int] = {
+    111: 6, 112: 6, 121: 6, 122: 6, 123: 6, 124: 6, 131: 7, 132: 7, 133: 7, 141: 2, 142: 2,
+    211: 4, 212: 4, 213: 4, 221: 4, 222: 4, 223: 4, 231: 2, 241: 4, 242: 4, 243: 5, 244: 1,
+    311: 1, 312: 1, 313: 1, 321: 2, 322: 5, 323: 5, 324: 5, 331: 7, 332: 7, 333: 7, 334: 7, 335: 8,
+    411: 3, 412: 3, 421: 3, 422: 3, 423: 3, 511: 0, 512: 0, 521: 0, 522: 0, 523: 0,
+}
+
+
+def _crosswalk_to_fuel_uint8(raw_arr: np.ndarray, *, source_kind: str) -> np.ndarray:
+    """Safely map int32 reprojected Dynamic World / CORINE / CLC classes into uint8 fuel codes."""
+    out = np.zeros(raw_arr.shape, dtype=np.uint8)
+    for code_i in np.unique(raw_arr).tolist():
+        val = int(code_i)
+        if val <= 0:
+            continue
+        if source_kind == "corine":
+            mapped = _CORINE_TO_FUEL.get(val, 5 if 200 <= val < 400 else 7)
+        elif val in _DW_TO_FUEL:
+            mapped = _DW_TO_FUEL[val]
+        elif val in _CORINE_TO_FUEL:
+            mapped = _CORINE_TO_FUEL[val]
+        else:
+            mapped = int(min(255, max(1, val)))
+        out[raw_arr == val] = np.uint8(mapped)
+    return out
+
+
 def load_and_crosswalk_preignition_fuel(
     *,
     t_ign: datetime,
@@ -60,20 +89,24 @@ def load_and_crosswalk_preignition_fuel(
 ) -> np.ndarray:
     """Reproject strictly pre-ignition fallback fuel raster onto the target event window."""
     cand_path: Path | None = None
+    source_kind = "dw"
     if t_ign.year >= 2021 and pre_dw_path is not None and pre_dw_path.is_file():
         cand_path = pre_dw_path
+        source_kind = "dw"
     elif corine_path is not None and corine_path.is_file():
         cand_path = corine_path
+        source_kind = "corine"
     elif pre_dw_path is not None and pre_dw_path.is_file():
         cand_path = pre_dw_path
+        source_kind = "dw"
     if cand_path is None:
         return np.zeros(shape_hw, dtype=np.uint8)
 
-    out = np.zeros(shape_hw, dtype=np.uint8)
+    raw = np.zeros(shape_hw, dtype=np.int32)
     with rasterio.open(cand_path) as src:
         reproject(
             source=rasterio.band(src, 1),
-            destination=out,
+            destination=raw,
             src_transform=src.transform,
             src_crs=src.crs,
             dst_transform=transform,
@@ -82,7 +115,7 @@ def load_and_crosswalk_preignition_fuel(
             src_nodata=src.nodata if src.nodata is not None else 0,
             dst_nodata=0,
         )
-    return out
+    return _crosswalk_to_fuel_uint8(raw, source_kind=source_kind)
 
 
 def build_causal_fuel_raster(
@@ -114,10 +147,11 @@ def build_causal_fuel_raster(
     zafm = zafm_src.read(1, window=win)
     win_tf = zafm_src.window_transform(win)
 
+    cutoff_date = (t_ign - timedelta(days=7)).date()
     leaked_geoms = [
         (geom, 1)
         for fire_dt, geom in scars
-        if fire_dt >= t_ign and geom.intersects(buf_geom)
+        if fire_dt.date() >= cutoff_date and geom.intersects(buf_geom)
     ]
     if leaked_geoms:
         leaked_mask = rasterize(

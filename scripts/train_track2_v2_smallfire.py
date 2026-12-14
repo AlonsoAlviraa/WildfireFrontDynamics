@@ -38,9 +38,11 @@ from scripts.train_track2_wsts_utae_ar import (  # noqa: E402
     compute_fold_stats_and_pos_weight,
     expand_wsts_23_to_43_torch,
     slice_wsts_feature_subset,
+    vector_pairs_for_subset,
 )
 from wildfire_front.ml.d4_vector_aug import (  # noqa: E402
     WSTS_VECTOR_CHANNEL_PAIRS,
+    predict_with_d4_tta,
     transform_sincos_channels_d4,
 )
 from wildfire_front.ml.evaluation_mode import preserve_training_mode  # noqa: E402
@@ -48,6 +50,8 @@ from wildfire_front.ml.physics_controls import VALID_CONTROL_MODES  # noqa: E402
 from wildfire_front.ml.wsts_event_metrics import EventAPAccumulator, ordered_event_id  # noqa: E402
 from wildfire_front.ml.wsts_smallfire_v2 import (  # noqa: E402
     SmallFireAwareLoss,
+    evaluate_model_tiled_hann_overlap,
+    fit_affine_platt_and_sm_ef1,
     fit_observable_size_stratified_oof_calibration,
     observable_fire_size_pixels,
 )
@@ -113,19 +117,21 @@ def summarize_size_stratified_event_ap(per_event: dict[str, dict[str, Any]]) -> 
 
 @preserve_training_mode
 def evaluate_smallfire_tiled128(
-    model: torch.nn.Module,
+    model: torch.nn.Module | Sequence[torch.nn.Module],
     loader: DataLoader[Any],
     device: torch.device,
     *,
     expected_year: int | None,
     tile_size: int = 128,
+    tile_overlap: float = 0.5,
     tta_views: int = 4,
     tile_batch_size: int = 64,
     max_cal_pixels: int = 1_500_000,
     means: np.ndarray | None = None,
     stds: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate tiled-128 AP + observable pre-step ch 39 grouped-OOF calibration."""
+    """Evaluate tiled-128 AP (0% or Hann overlap) + Platt/SM-EF1 + ch39 stratified OOF cal."""
+    models = list(model) if isinstance(model, (list, tuple, torch.nn.ModuleList)) else [model]
     acc = EventAPAccumulator()
     sample_logits: list[np.ndarray] = []
     sample_targets: list[np.ndarray] = []
@@ -137,6 +143,38 @@ def evaluate_smallfire_tiled128(
     n_total = len(loader)
     per_sample_budget = max(256, max_cal_pixels // max(1, n_total))
 
+    def _infer_tiles(batch_tiles: torch.Tensor, ctrl_seed: int) -> np.ndarray:
+        _, _, ch_in, _, _ = batch_tiles.shape
+        x_tiles = batch_tiles.to(device, non_blocking=True)
+        if ch_in == 23:
+            if means_t is None or stds_t is None:
+                raise ValueError("means and stds are required when evaluating raw 23-channel scenes")
+            x_43 = expand_wsts_23_to_43_torch(x_tiles, means_t, stds_t)
+        else:
+            x_43 = x_tiles
+        logits_members: list[np.ndarray] = []
+        for m in models:
+            spec_m = getattr(m, "spec", None)
+            bb_name = str(getattr(spec_m, "backbone_name", ""))
+            subset = str(getattr(spec_m, "feature_subset", "all"))
+            vec_pairs = vector_pairs_for_subset(subset)
+            use_amp, amp_dtype, _ = _resolve_amp(device, bb_name)
+            x_sub = slice_wsts_feature_subset(x_43, subset)
+
+            def _pred(z: torch.Tensor, _m: torch.nn.Module = m) -> torch.Tensor:
+                out = _m(z, control_seed=ctrl_seed)
+                assert isinstance(out, torch.Tensor)
+                return out
+
+            with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
+                lg_b = (
+                    predict_with_d4_tta(_pred, x_sub, vec_pairs, num_views=tta_views)
+                    if tta_views > 1
+                    else _pred(x_sub)
+                )
+            logits_members.append(lg_b[:, 0].float().detach().cpu().numpy())
+        return np.mean(logits_members, axis=0)
+
     with torch.no_grad():
         for idx, batch in enumerate(loader):
             inputs, labels = batch[0], batch[1]
@@ -146,35 +184,55 @@ def evaluate_smallfire_tiled128(
                 if expected_year is not None
                 else f"synthetic/ev_{idx // 2:02d}"
             )
-            tile_preds = _iter_tiled_scene_logits(
-                model,
-                inputs,
-                device,
-                tile_size=tile_size,
-                tta_views=tta_views,
-                tile_batch_size=tile_batch_size,
-                means_t=means_t,
-                stds_t=stds_t,
-                ctrl_seed=1337 + idx,
-            )
-            _, _, _, height, width = inputs.shape
+            _, _, ch, height, width = inputs.shape
             scene_stride = max(1, (int(height) * int(width)) // per_sample_budget)
-            sc_l: list[np.ndarray] = []
-            sc_t: list[np.ndarray] = []
-            for top, left, vh, vw, tile_logits_2d in tile_preds:
-                tile_logits = tile_logits_2d.ravel()
-                probs = 1.0 / (1.0 + np.exp(-np.clip(tile_logits, -40.0, 40.0)))
-                t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
+            if float(tile_overlap) > 0.0 or len(models) > 1 or height < tile_size or width < tile_size:
+                scene_logits = evaluate_model_tiled_hann_overlap(
+                    inputs,
+                    lambda bt, _s=1337 + idx: _infer_tiles(bt, _s),
+                    tile_size=tile_size,
+                    tile_overlap=tile_overlap,
+                    tile_batch_size=tile_batch_size,
+                    pad_value=float("nan") if ch == 23 else 0.0,
+                )
+                lg_flat = scene_logits.ravel()
+                probs = 1.0 / (1.0 + np.exp(-np.clip(lg_flat, -40.0, 40.0)))
+                t_np = (labels[0, :height, :width].numpy() > 0.5).astype(np.uint8).ravel()
                 acc.add(event_id, probs, t_np)
-                sc_l.append(tile_logits[::scene_stride].astype(np.float32))
-                sc_t.append(t_np[::scene_stride].astype(np.float32))
-            sample_logits.append(np.concatenate(sc_l))
-            sample_targets.append(np.concatenate(sc_t))
+                sample_logits.append(lg_flat[::scene_stride].astype(np.float32))
+                sample_targets.append(t_np[::scene_stride].astype(np.float32))
+            else:
+                tile_preds = _iter_tiled_scene_logits(
+                    models[0],
+                    inputs,
+                    device,
+                    tile_size=tile_size,
+                    tta_views=tta_views,
+                    tile_batch_size=tile_batch_size,
+                    means_t=means_t,
+                    stds_t=stds_t,
+                    ctrl_seed=1337 + idx,
+                )
+                sc_l: list[np.ndarray] = []
+                sc_t: list[np.ndarray] = []
+                for top, left, vh, vw, tile_logits_2d in tile_preds:
+                    tile_logits = tile_logits_2d.ravel()
+                    probs = 1.0 / (1.0 + np.exp(-np.clip(tile_logits, -40.0, 40.0)))
+                    t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
+                    acc.add(event_id, probs, t_np)
+                    sc_l.append(tile_logits[::scene_stride].astype(np.float32))
+                    sc_t.append(t_np[::scene_stride].astype(np.float32))
+                sample_logits.append(np.concatenate(sc_l))
+                sample_targets.append(np.concatenate(sc_t))
             sample_obs_px.append(obs_px)
             sample_event_ids.append(event_id)
 
     rep = acc.finish()
+    rep["tile_overlap"] = float(tile_overlap)
     rep["size_stratified_event_ap"] = summarize_size_stratified_event_ap(rep["per_event"])
+    rep["affine_platt_sm_ef1"] = fit_affine_platt_and_sm_ef1(
+        sample_logits, sample_targets, sample_event_ids
+    )
     rep["observable_size_oof_calibration"] = fit_observable_size_stratified_oof_calibration(
         sample_logits,
         sample_targets,
@@ -194,28 +252,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--pretrained", action="store_true")
     parser.add_argument("--feature-subset", choices=("all", "veg", "veg_topo"), default="all")
     parser.add_argument("--control-mode", choices=VALID_CONTROL_MODES, default="none")
-    parser.add_argument("--epochs", type=int, default=12)
+    parser.add_argument("--epochs", type=int, default=18)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=3e-4)
-    parser.add_argument("--weight-decay", type=float, default=2e-2)
+    parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--warmup-epochs", type=int, default=1)
     parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--ema-decay", type=float, default=0.996)
     parser.add_argument("--tta-views", type=int, default=4)
+    parser.add_argument("--tile-overlap", type=float, default=0.5)
     parser.add_argument("--attention-heads", type=int, default=16)
     parser.add_argument("--full-res-env-channels", type=int, default=24)
     parser.add_argument("--drop-path-rate", type=float, default=0.1)
     parser.add_argument("--use-physics-attention", action="store_true")
     parser.add_argument("--use-advection", action="store_true")
-    parser.add_argument("--loss-mode", choices=("focal_tversky", "bce_tsdf"), default="focal_tversky")
+    parser.add_argument("--loss-mode", choices=("focal_tversky", "bce_tsdf"), default="bce_tsdf")
     parser.add_argument("--bce-pos-weight", type=float, default=10.0)
-    parser.add_argument("--tversky-weight", type=float, default=0.35)
+    parser.add_argument("--tversky-weight", type=float, default=0.0)
     parser.add_argument("--tversky-alpha", type=float, default=0.35)
     parser.add_argument("--tversky-beta", type=float, default=0.65)
-    parser.add_argument("--tsdf-weight", type=float, default=0.05)
-    parser.add_argument("--size-pivot-pixels", type=float, default=500.0)
-    parser.add_argument("--min-sample-weight", type=float, default=0.4)
-    parser.add_argument("--max-sample-weight", type=float, default=3.0)
+    parser.add_argument("--soft-dice-weight", type=float, default=0.0)
+    parser.add_argument("--tsdf-weight", type=float, default=0.02)
+    parser.add_argument("--size-pivot-pixels", type=float, default=75.0)
+    parser.add_argument("--empty-tile-weight", type=float, default=1.0)
+    parser.add_argument("--min-sample-weight", type=float, default=0.75)
+    parser.add_argument("--max-sample-weight", type=float, default=2.0)
+    parser.add_argument("--eval-only-checkpoints", nargs="*", type=str, default=())
     parser.add_argument("--eval-every", type=int, default=3)
     parser.add_argument("--eval-start", type=int, default=3)
     parser.add_argument("--num-workers", type=int, default=-1)
@@ -297,6 +359,121 @@ def main(argv: Sequence[str] | None = None) -> int:
         pin_memory=pin_mem,
     )
 
+    if args.eval_only_checkpoints:
+        known_backbones = (
+            "convnextv2_tiny",
+            "convnext_small",
+            "convnext_tiny",
+            "resnet34d",
+            "resnet18",
+        )
+        loaded_models: list[torch.nn.Module] = []
+        resolved_ckpt_paths: list[str] = []
+        for spec_str in args.eval_only_checkpoints:
+            bb_explicit: str | None = None
+            ckpt_tok = spec_str
+            if ":" in spec_str and not Path(spec_str).is_file():
+                prefix, rest = spec_str.split(":", 1)
+                if len(prefix) > 1 or prefix in known_backbones:
+                    bb_explicit = prefix
+                    ckpt_tok = rest
+            ckpt_p = Path(ckpt_tok)
+            resolved_ckpt_paths.append(str(ckpt_p))
+            ckpt = torch.load(ckpt_p, map_location=device, weights_only=False)
+            state_d = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+            ckpt_meta = ckpt if isinstance(ckpt, dict) else {}
+
+            if bb_explicit is not None:
+                bb_i = bb_explicit
+            elif isinstance(ckpt_meta.get("backbone"), str):
+                bb_i = str(ckpt_meta["backbone"])
+            else:
+                low_p = ckpt_p.as_posix().lower()
+                bb_i = next((cand_b for cand_b in known_backbones if cand_b in low_p), args.backbone)
+
+            sub_i = str(ckpt_meta.get("feature_subset", args.feature_subset))
+            has_phys_attn = bool(
+                ckpt_meta.get(
+                    "use_physics_attention",
+                    any(k.startswith(("wcab.", "scab.", "dual_gate.")) for k in state_d),
+                )
+            )
+            has_adv = bool(
+                ckpt_meta.get(
+                    "use_advection",
+                    "fire_stem.0.weight" in state_d and int(state_d["fire_stem.0.weight"].shape[1]) == 5,
+                )
+            )
+            has_rel = bool(
+                ckpt_meta.get(
+                    "use_reliability_gate",
+                    any(k.startswith("reliability_gate.") for k in state_d),
+                )
+            )
+            env_ch_i = int(
+                ckpt_meta.get(
+                    "full_res_env_channels",
+                    state_d["env_stem.0.weight"].shape[0]
+                    if "env_stem.0.weight" in state_d
+                    else args.full_res_env_channels,
+                )
+            )
+            attn_heads_i = int(ckpt_meta.get("attention_heads", args.attention_heads))
+
+            m_i = PhysicsGatedUTAEAR(
+                spec_for_wsts_subset(
+                    sub_i,
+                    backbone_name=bb_i,
+                    pretrained=False,
+                    attention_heads=attn_heads_i,
+                    rollout_steps=1,
+                    use_physics_attention=has_phys_attn,
+                    use_advection=has_adv,
+                    use_reliability_gate=has_rel,
+                    full_res_env_channels=env_ch_i,
+                    drop_path_rate=float(args.drop_path_rate),
+                    bottleneck_dropout=0.05,
+                    control_mode=args.control_mode,
+                )
+            ).to(device)
+            m_i.load_state_dict(state_d)
+            m_i.eval()
+            loaded_models.append(m_i)
+        rep = evaluate_smallfire_tiled128(
+            torch.nn.ModuleList(loaded_models),
+            val_loader,
+            device,
+            expected_year=expected_val_year,
+            tile_overlap=float(args.tile_overlap),
+            tta_views=args.tta_views,
+            means=means,
+            stds=stds,
+        )
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        out_eval = args.out_dir / "TRACK2_EVAL_HANN_REPORT.json"
+        out_eval.write_text(
+            json.dumps(
+                {
+                    "schema": "wfd_track2_eval_hann_report_v1",
+                    "checkpoints": resolved_ckpt_paths,
+                    "val_year": val_year,
+                    "sealed_test_year": WSTS_SEALED_TEST_YEAR,
+                    "test_evaluated": False,
+                    "tta_views": int(args.tta_views),
+                    "tile_overlap": float(args.tile_overlap),
+                    "micro_average_precision": float(rep["micro_average_precision"]),
+                    "event_macro_average_precision": float(rep["event_macro_average_precision"]),
+                    "size_stratified_event_ap": rep["size_stratified_event_ap"],
+                    "affine_platt_sm_ef1": rep["affine_platt_sm_ef1"],
+                    "observable_size_oof_calibration": rep["observable_size_oof_calibration"],
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return 0
+
     model = PhysicsGatedUTAEAR(
         spec_for_wsts_subset(
             args.feature_subset,
@@ -319,8 +496,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         tversky_weight=float(args.tversky_weight),
         tversky_alpha=float(args.tversky_alpha),
         tversky_beta=float(args.tversky_beta),
+        soft_dice_weight=float(args.soft_dice_weight),
         tsdf_weight=float(args.tsdf_weight),
         size_pivot_pixels=float(args.size_pivot_pixels),
+        empty_tile_weight=float(args.empty_tile_weight),
         min_sample_weight=float(args.min_sample_weight),
         max_sample_weight=float(args.max_sample_weight),
     )
@@ -452,7 +631,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         row: dict[str, Any] = {"epoch": epoch, "train_loss": mean_loss, "elapsed_sec": round(time.perf_counter() - t0, 2)}
         if do_eval:
             raw_rep = evaluate_smallfire_tiled128(
-                model, val_loader, device, expected_year=expected_val_year, tta_views=args.tta_views, means=means, stds=stds
+                model,
+                val_loader,
+                device,
+                expected_year=expected_val_year,
+                tile_overlap=float(args.tile_overlap),
+                tta_views=args.tta_views,
+                means=means,
+                stds=stds,
             )
             chosen_rep = raw_rep
             chosen_src = "raw"
@@ -461,7 +647,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 try:
                     model.load_state_dict(ema.shadow)
                     ema_rep = evaluate_smallfire_tiled128(
-                        model, val_loader, device, expected_year=expected_val_year, tta_views=args.tta_views, means=means, stds=stds
+                        model,
+                        val_loader,
+                        device,
+                        expected_year=expected_val_year,
+                        tile_overlap=float(args.tile_overlap),
+                        tta_views=args.tta_views,
+                        means=means,
+                        stds=stds,
                     )
                 finally:
                     model.load_state_dict(saved_state)
@@ -477,6 +670,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 best_ap = ap
                 best_rep = chosen_rep
                 best_source = chosen_src
+                src_state = ema.shadow if chosen_src == "ema" else model.state_dict()
+                best_state_dict = {k: v.detach().cpu().clone() for k, v in src_state.items()}
+                torch.save(
+                    {
+                        "model": best_state_dict,
+                        "backbone": args.backbone,
+                        "feature_subset": args.feature_subset,
+                        "use_physics_attention": bool(args.use_physics_attention),
+                        "use_advection": bool(args.use_advection),
+                        "attention_heads": int(args.attention_heads),
+                        "full_res_env_channels": int(args.full_res_env_channels),
+                        "val_year": val_year,
+                        "val_ap": best_ap,
+                        "selected_source": chosen_src,
+                    },
+                    args.out_dir / f"best_{args.backbone}.pt",
+                )
         history.append(row)
         print(f"[Track2 v2 val={val_year} {args.backbone}/{args.control_mode}] ep={epoch}/{args.epochs} loss={mean_loss:.4f} val_ap={row.get('val_micro_ap')}", flush=True)
 
@@ -500,6 +710,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "best_micro_average_precision": best_ap,
         "event_macro_average_precision": best_rep["event_macro_average_precision"],
         "size_stratified_event_ap": best_rep["size_stratified_event_ap"],
+        "affine_platt_sm_ef1": best_rep.get("affine_platt_sm_ef1"),
         "observable_size_oof_calibration": best_rep["observable_size_oof_calibration"],
         "history": history,
     }

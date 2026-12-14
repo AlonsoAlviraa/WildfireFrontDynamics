@@ -157,11 +157,16 @@ class SkadiTerrainSampler:
         return elev, upslope
 
 
-def _downsample_bool_2x(mask: np.ndarray) -> np.ndarray:
+def _downsample_bool_2x(mask: np.ndarray, *, preserve_empty_fallback: bool = True) -> np.ndarray:
+    """Area-preserving 2x2 downsample (burned if >=2/4 pixels active; single-pixel fallback)."""
     h, w = mask.shape
     h2, w2 = h // 2, w // 2
-    sub = mask[: h2 * 2, : w2 * 2].reshape(h2, 2, w2, 2)
-    return np.any(sub, axis=(1, 3))
+    sub = mask[: h2 * 2, : w2 * 2].astype(np.uint8).reshape(h2, 2, w2, 2)
+    counts = sub.sum(axis=(1, 3))
+    pooled = counts >= 2
+    if preserve_empty_fallback and bool(mask.any()) and not bool(pooled.any()):
+        return counts > 0
+    return pooled
 
 
 def _pad_pt_feat(feat: np.ndarray, pad_h: int, pad_w: int) -> np.ndarray:
@@ -305,7 +310,7 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
             for k_idx, dt_val in enumerate(horizons):
                 dt_h = float(max(0.25, dt_val))
                 tgt_2x = _downsample_bool_2x(targets[k_idx]).astype(np.uint8)
-                tsdf_2x = _mask_to_tsdf(tgt_2x > 0.5, resolution_m=500.0, tau=3.0)
+                tsdf_2x = _mask_to_tsdf(tgt_2x > 0.5, resolution_m=200.0, tau=3.0)
                 w_k = w_means[min(k_idx, len(w_means) - 1)]
                 meta = {
                     "id": cid,
@@ -439,6 +444,7 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
         w_t = torch.from_numpy(wind_xy.copy())
         s_t = torch.from_numpy(slope_xy.copy())
 
+        wh_arr = it["wh"].copy()
         if self.augment_d4:
             op = int(self.rng.integers(0, 8))
             if op != 0:
@@ -449,6 +455,8 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
                 tsdf_t = _apply_d4_vec_tensor(tsdf_t, (), op)
                 w_t = _apply_d4_vec_tensor(w_t, ((0, 1),), op)
                 s_t = _apply_d4_vec_tensor(s_t, ((0, 1),), op)
+                wh_uv = _apply_d4_vec_tensor(torch.from_numpy(wh_arr[:, 0:2]).reshape(2, 1, 1), ((0, 1),), op)
+                wh_arr[:, 0:2] = wh_uv.reshape(1, 2).numpy()
 
         # Build compact 1-horizon weather tensor without any target leakage
         return {
@@ -459,7 +467,7 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
             "target_tsdf": tsdf_t,
             "wind_xy": w_t,
             "slope_xy": s_t,
-            "weather_horizon": torch.from_numpy(it["wh"].copy()),
+            "weather_horizon": torch.from_numpy(wh_arr),
             "dt_h": float(it["meta"]["dt_h"]),
             "orig_h": int(out_hw[0]),
             "orig_w": int(out_hw[1]),
@@ -491,6 +499,62 @@ class LeadBucketBatchSampler(Sampler[list[int]]):
 
 
 @torch.no_grad()
+def calibrate_pt_threshold_on_train(
+    model: torch.nn.Module,
+    train_ds: PTIrregularDataset,
+    device: torch.device,
+    *,
+    thresholds: Sequence[float] = (0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75),
+    max_eval_items: int = 160,
+) -> float:
+    """Select threshold maximizing pooled growth IoU strictly on TRAIN split (zero VAL leakage)."""
+    was_training = model.training
+    was_aug = train_ds.augment_d4
+    model.eval()
+    train_ds.augment_d4 = False
+    stats: dict[float, list[int]] = {float(t): [0, 0] for t in thresholds}
+    try:
+        step = max(1, len(train_ds) // max(1, int(max_eval_items)))
+        for idx in range(0, len(train_ds), step):
+            b = train_ds[idx]
+            feats = b["features"].unsqueeze(0).to(device)
+            cur = b["current"].unsqueeze(0).to(device)
+            cand = b["candidate"].unsqueeze(0).to(device)
+            w_xy = b["wind_xy"].unsqueeze(0).to(device)
+            s_xy = b["slope_xy"].unsqueeze(0).to(device)
+            wh = b["weather_horizon"].unsqueeze(0).to(device)
+            dt_h = float(b["dt_h"])
+            out = model(
+                feats,
+                cur,
+                cand,
+                wind_xy=w_xy,
+                slope_xy=s_xy,
+                weather_horizon=wh,
+                horizons=(dt_h,),
+                control_seed=1337 + idx,
+            )
+            prob = out["marginal_prob"][0, 0].float().cpu().numpy()
+            tgt = b["target_growth"][0].cpu().numpy() > 0.5
+            valid_c = b["candidate"][0].cpu().numpy() > 0.5
+            for thr_f, counts in stats.items():
+                pr = (prob >= thr_f) & valid_c
+                counts[0] += int(np.count_nonzero(pr & tgt))
+                counts[1] += int(np.count_nonzero(pr | tgt))
+    finally:
+        train_ds.augment_d4 = was_aug
+        model.train(was_training)
+
+    best_thr, best_iou = 0.5, -1.0
+    for thr_f, (inter, union) in stats.items():
+        iou = inter / max(1, union)
+        if iou > best_iou:
+            best_iou = iou
+            best_thr = thr_f
+    return float(best_thr)
+
+
+@torch.no_grad()
 def evaluate_pt_val(
     model: torch.nn.Module,
     val_ds: PTIrregularDataset,
@@ -505,8 +569,17 @@ def evaluate_pt_val(
     inter_tot, union_tot, rec_tp, rec_fn, pred_tot = 0, 0, 0, 0, 0
     by_group: dict[str, list[tuple[int, int, int, int]]] = defaultdict(list)
 
+    n_val = len(val_ds)
+    shuf_rng = np.random.default_rng(1337)
+    perm_idx = shuf_rng.permutation(n_val).tolist() if n_val > 1 else [0]
+    if n_val > 1:
+        for idx in range(n_val):
+            if perm_idx[idx] == idx:
+                swap_j = (idx + 1) % n_val
+                perm_idx[idx], perm_idx[swap_j] = perm_idx[swap_j], perm_idx[idx]
+
     try:
-        for i in range(len(val_ds)):
+        for i in range(n_val):
             batch = val_ds[i]
             it = val_ds.items[i]
             meta = it["meta"]
@@ -519,6 +592,21 @@ def evaluate_pt_val(
             dt_h = float(meta["dt_h"])
             h2, w2 = int(batch["orig_h"]), int(batch["orig_w"])
 
+            eff_ctrl = control_mode_override
+            extra_kw: dict[str, Any] = {}
+            if eff_ctrl == "constant":
+                extra_kw["neutral_constant_ctrl"] = True
+            elif eff_ctrl == "shuffled" and n_val > 1:
+                donor = val_ds[int(perm_idx[i])]
+                dw = donor["wind_xy"].mean(dim=(-2, -1), keepdim=True).expand(2, feats.shape[2], feats.shape[3]).to(device)
+                w_xy = dw.unsqueeze(0)
+                wh = donor["weather_horizon"].unsqueeze(0).to(device)
+                feats = feats.clone()
+                d_met = donor["features"][11:16].mean(dim=(-2, -1), keepdim=True).expand(5, feats.shape[2], feats.shape[3]).to(device)
+                feats[0, 11:16] = d_met
+                # Avoid double-rotating unaligned B=1 vector after donor meteorology replacement
+                eff_ctrl = "none"
+
             out = model(
                 feats,
                 cur,
@@ -528,7 +616,8 @@ def evaluate_pt_val(
                 weather_horizon=wh,
                 horizons=(dt_h,),
                 control_seed=1337 + i,
-                control_mode_override=control_mode_override,
+                control_mode_override=eff_ctrl,
+                **extra_kw,
             )
             prob_2x = out["marginal_prob"][:, :, :h2, :w2]
             orig_cur = meta["orig_cur"] > 0
@@ -560,11 +649,18 @@ def evaluate_pt_val(
         for rows in by_group.values()
         if sum(r[1] for r in rows) > 0
     ]
+    pair_ious = [
+        float(np.mean([r[0] / r[1] for r in rows if r[1] > 0]))
+        for rows in by_group.values()
+        if any(r[1] > 0 for r in rows)
+    ]
     return {
         "incident_groups": len(by_group),
         "pairs": len(val_ds),
+        "threshold": float(threshold),
         "pooled_growth_iou": float(inter_tot / max(1, union_tot)),
         "incident_mean_growth_iou": float(np.mean(group_ious)) if group_ious else 0.0,
+        "incident_mean_pair_iou": float(np.mean(pair_ious)) if pair_ious else 0.0,
         "pooled_growth_recall": float(rec_tp / max(1, rec_tp + rec_fn)),
         "area_ratio": float(pred_tot / max(1, rec_tp + rec_fn)),
         "vs_gfs_learned_sweep_delta": (
@@ -586,6 +682,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--crop-size", type=int, default=96)
     parser.add_argument("--base-channels", type=int, default=24)
     parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--tversky-alpha", type=float, default=0.55)
+    parser.add_argument("--tversky-beta", type=float, default=0.45)
     parser.add_argument("--ema-decay", type=float, default=0.992)
     parser.add_argument("--run-inference-controls", action="store_true")
     parser.add_argument("--max-cases", type=int, default=None)
@@ -627,12 +725,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         covariate_dropout=float(args.covariate_dropout),
     ).to(device)
     ema = ModelEMA(model, decay=float(args.ema_decay))
-    criterion = DecoupledRandersHurdleLoss()
+    criterion = DecoupledRandersHurdleLoss(
+        tversky_alpha=float(args.tversky_alpha),
+        tversky_beta=float(args.tversky_beta),
+    )
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=3e-2)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, args.epochs))
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     best_iou = -1.0
+    best_thr = 0.5
     best_rep: dict[str, Any] | None = None
     best_state: dict[str, torch.Tensor] | None = None
     history: list[dict[str, Any]] = []
@@ -651,7 +753,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             w_xy = batch["wind_xy"].to(device)
             s_xy = batch["slope_xy"].to(device)
             wh = batch["weather_horizon"].to(device)
-            dt_h = float(batch["dt_h"][0].item())
+            dt_h_vec = batch["dt_h"].to(device=device, dtype=torch.float32).view(-1, 1)
 
             optimizer.zero_grad(set_to_none=True)
             out = model(
@@ -661,7 +763,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 wind_xy=w_xy,
                 slope_xy=s_xy,
                 weather_horizon=wh,
-                horizons=(dt_h,),
+                horizons=dt_h_vec,
                 control_seed=args.seed + epoch * 1000 + b_idx,
             )
             losses = criterion(out, tgt, cand, target_tsdf=tsdf)
@@ -673,10 +775,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_b += 1
         scheduler.step()
 
-        rep = evaluate_pt_val(model, val_ds, device)
+        train_thr = calibrate_pt_threshold_on_train(model, train_ds, device)
+        rep = evaluate_pt_val(model, val_ds, device, threshold=train_thr)
+        cand_src = "raw"
+        cand_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        if epoch >= max(2, args.epochs // 2):
+            saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            try:
+                model.load_state_dict(ema.shadow)
+                ema_thr = calibrate_pt_threshold_on_train(model, train_ds, device)
+                ema_rep = evaluate_pt_val(model, val_ds, device, threshold=ema_thr)
+                if ema_rep["incident_mean_growth_iou"] >= rep["incident_mean_growth_iou"]:
+                    rep = ema_rep
+                    train_thr = ema_thr
+                    cand_src = "ema"
+                    cand_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            finally:
+                model.load_state_dict(saved_state)
+
         row = {
             "epoch": epoch,
             "train_loss": tot_l / max(1, n_b),
+            "selected_source": cand_src,
+            "calibrated_train_threshold": train_thr,
             "elapsed_sec": round(time.perf_counter() - t0, 2),
             "val_incident_mean_growth_iou": rep["incident_mean_growth_iou"],
             "val_pooled_growth_iou": rep["pooled_growth_iou"],
@@ -684,11 +805,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         history.append(row)
         if rep["incident_mean_growth_iou"] > best_iou:
             best_iou = rep["incident_mean_growth_iou"]
+            best_thr = train_thr
             best_rep = rep
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            best_state = cand_state
         print(
-            f"[PT Iberia {args.arch}/{args.control_mode}] ep={epoch}/{args.epochs} "
-            f"loss={row['train_loss']:.4f} inc_iou={best_iou:.6f} pooled={rep['pooled_growth_iou']:.6f}",
+            f"[PT Iberia {args.arch}/{args.control_mode}] ep={epoch}/{args.epochs} src={cand_src} "
+            f"thr={train_thr:.2f} loss={row['train_loss']:.4f} inc_iou={best_iou:.6f} pooled={rep['pooled_growth_iou']:.6f}",
             flush=True,
         )
 
@@ -697,7 +819,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     inf_controls: dict[str, Any] | None = None
     if args.run_inference_controls:
         inf_controls = {
-            ctrl: evaluate_pt_val(model, val_ds, device, control_mode_override=ctrl)
+            ctrl: evaluate_pt_val(model, val_ds, device, control_mode_override=ctrl, threshold=best_thr)
             for ctrl in VALID_CONTROL_MODES
         }
 

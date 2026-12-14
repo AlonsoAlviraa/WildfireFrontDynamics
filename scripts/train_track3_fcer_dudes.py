@@ -23,10 +23,14 @@ from wildfire_front.ml.fcer_dudes import (
     DUDESDistillationLoss,
     DUDESStudentWrapper,
     _binary_entropy,
+    _compute_fcer_region,
+    calibrate_event_grouped_oof_probs,
     compute_asd_and_fcer_mask,
+    compute_gt_fixed_band_mask,
     ensemble_predictive_uncertainty,
     evaluate_fcer_metrics,
     fit_event_grouped_temperature_and_contract,
+    fit_omega_band_card_calibrator,
 )
 
 
@@ -203,17 +207,96 @@ def run_dudes_calibration(
 
     student_fcer_raw = evaluate_fcer_metrics(eval_probs_np, eval_uq_np, eval_targets)
 
+    # Fixed shared evaluation regions eliminate F-02 background-dilution mask mismatches
+    teacher_eval_p = np.clip(teacher_mean_arr[eval_idx], 1e-6, 1.0 - 1e-6)
+    teacher_eval_logits = np.log(teacher_eval_p / (1.0 - teacher_eval_p))
+    teacher_oof_probs, _, _ = calibrate_event_grouped_oof_probs(
+        teacher_eval_logits, eval_targets, eval_event_ids
+    )
+    teacher_matched_reg = _compute_fcer_region(
+        teacher_oof_probs, eval_targets, threshold=0.5, miss_fcer_radius_px=6
+    )
+    student_oof_probs, _, _ = calibrate_event_grouped_oof_probs(
+        eval_logits_np, eval_targets, eval_event_ids
+    )
+    student_matched_reg = _compute_fcer_region(
+        student_oof_probs, eval_targets, threshold=0.5, miss_fcer_radius_px=6
+    )
+    gt_r6_masks = [compute_gt_fixed_band_mask(eval_targets[i], radius_px=6) for i in range(eval_targets.shape[0])]
+    gt_r6_stack = np.stack(gt_r6_masks, axis=0)
+    if not gt_r6_stack.any():
+        gt_r6_stack = np.ones_like(eval_targets, dtype=bool)
+    gt_r6_reg: tuple[np.ndarray, list[float]] = (gt_r6_stack, [6.0])
+    union_stack = teacher_matched_reg[0] | student_matched_reg[0]
+    if not union_stack.any():
+        union_stack = np.ones_like(eval_targets, dtype=bool)
+    union_reg: tuple[np.ndarray, list[float]] = (
+        union_stack,
+        list(teacher_matched_reg[1]) or list(student_matched_reg[1]),
+    )
+
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "dudes_student.pt"
     val_blob = out_dir / "val_logits_targets.npz"
+    teacher_blob = out_dir / "teacher_eval_logits_targets.npz"
     np.savez_compressed(
         val_blob,
         logits=eval_logits_np,
         targets=eval_targets.astype(np.uint8),
         student_uq=eval_uq_np,
     )
+    np.savez_compressed(
+        teacher_blob,
+        logits=teacher_eval_logits,
+        targets=eval_targets.astype(np.uint8),
+    )
     torch.save({"student": student.state_dict()}, ckpt_path)
     ckpt_sha = hashlib.sha256(ckpt_path.read_bytes()).hexdigest()
+
+    shared_masks: dict[str, tuple[np.ndarray, list[float]]] = {
+        "matched_teacher_fcer": teacher_matched_reg,
+        "matched_gt_fixed_band_r6": gt_r6_reg,
+        "matched_union_fcer": union_reg,
+    }
+    matched_reports: dict[str, Any] = {}
+    teacher_uq_eval = (
+        _binary_entropy(teacher_eval_p) if uq_target == "total_entropy" else teacher_mi_arr[eval_idx]
+    )
+    for m_name, m_reg in shared_masks.items():
+        t_cal = fit_event_grouped_temperature_and_contract(
+            teacher_eval_logits,
+            eval_targets,
+            eval_event_ids,
+            binding={
+                "product_id": "wsts_4member_teacher_v1",
+                "protocol_id": f"{m_name}_v1",
+                "model_sha256": ckpt_sha,
+            },
+            val_paths=[teacher_blob],
+            student_uq=teacher_uq_eval,
+            fixed_region=m_reg,
+        )
+        s_cal = fit_event_grouped_temperature_and_contract(
+            eval_logits_np,
+            eval_targets,
+            eval_event_ids,
+            binding={
+                "product_id": "dudes_single_pass_v1",
+                "protocol_id": f"{m_name}_v1",
+                "model_sha256": ckpt_sha,
+            },
+            val_paths=[val_blob],
+            student_uq=eval_uq_np,
+            fixed_region=m_reg,
+        )
+        matched_reports[m_name] = {
+            "matched_fcer_pixels": float(m_reg[0].sum()),
+            "teacher_oof_metrics": t_cal["fcer_metrics"],
+            "student_oof_metrics": s_cal["fcer_metrics"],
+            "student_vs_teacher_brier_delta": (
+                float(t_cal["fcer_metrics"]["fcer_brier"]) - float(s_cal["fcer_metrics"]["fcer_brier"])
+            ),
+        }
 
     cal_bundle = fit_event_grouped_temperature_and_contract(
         eval_logits_np,
@@ -221,11 +304,19 @@ def run_dudes_calibration(
         eval_event_ids,
         binding={
             "product_id": "dudes_single_pass_v1",
-            "protocol_id": "fcer_1x_asd_grouped_holdout_val_v1",
+            "protocol_id": "fcer_matched_teacher_holdout_val_v2",
             "model_sha256": ckpt_sha,
         },
         val_paths=[val_blob],
         student_uq=eval_uq_np,
+        fixed_region=teacher_matched_reg,
+    )
+    omega_card = fit_omega_band_card_calibrator(
+        student_oof_probs,
+        eval_uq_np,
+        eval_targets,
+        eval_event_ids,
+        teacher_matched_reg[0],
     )
     # Write separate byte-bound cache contract container referencing `val_logits_targets.npz`
     np.savez_compressed(
@@ -239,9 +330,12 @@ def run_dudes_calibration(
     fcer_m = cal_bundle["fcer_metrics"]
     min_conf = float(fcer_m["min_calibrated_confidence"])
     report: dict[str, Any] = {
-        "schema": "wfd_track3_fcer_dudes_report_v1",
+        "schema": "wfd_track3_fcer_dudes_report_v2",
+        "test_evaluated": False,
         "uq_target": uq_target,
         "split_disjoint": True,
+        "num_train_events": len(train_events),
+        "num_eval_events": len(eval_events),
         "train_events": train_events,
         "eval_events": eval_events,
         "distill_loss": last_loss,
@@ -249,6 +343,11 @@ def run_dudes_calibration(
         "teacher_entropy_fcer": teacher_entropy_fcer,
         "student_raw_fcer": student_fcer_raw,
         "student_calibrated": cal_bundle,
+        "matched_masks": matched_reports,
+        "omega_band_card_calibration": omega_card,
+        "teacher_vs_student_matched_brier_delta": matched_reports["matched_teacher_fcer"][
+            "student_vs_teacher_brier_delta"
+        ],
         "teacher_vs_student_brier_delta": float(teacher_eval_fcer["fcer_brier"]) - float(fcer_m["fcer_brier"]),
         # True abstention test: legacy uncertainty_calibration_v1 had min_conf=0.6990 > abstain_below=0.45
         "breaks_legacy_0699_floor": bool(min_conf < 0.45),

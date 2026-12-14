@@ -568,6 +568,7 @@ def write_this_run_reliability_gate(
     ops_m: dict[str, Any],
     *,
     ml_metrics: dict[str, Any] | None = None,
+    ml_live_metrics: dict[str, Any] | None = None,
     open_metrics: dict[str, Any] | None = None,
     require_ops_for_go: bool = True,
     decision_policy: str = "field_ops",
@@ -594,6 +595,7 @@ def write_this_run_reliability_gate(
     outbox.mkdir(parents=True, exist_ok=True)
     kwargs: dict[str, Any] = {
         "ml_metrics": ml_metrics,
+        "ml_live_metrics": ml_live_metrics,
         "ops_metrics": ops_m,
         "open_metrics": open_metrics,
         "require_ops_for_go": require_ops_for_go,
@@ -641,6 +643,7 @@ def write_this_run_reliability_gate(
             "speed_vs_ref_ratio": ops_m.get("speed_vs_ref_ratio"),
         }
     )
+    ml_live_hash = content_hash(ml_live_metrics) if ml_live_metrics is not None else None
     provenance_ok = bool(
         card_a.audit.get("input_hash")
         and card_a.audit.get("output_hash")
@@ -674,6 +677,7 @@ def write_this_run_reliability_gate(
             "input_hash": card_a.audit.get("input_hash"),
             "output_hash": card_a.audit.get("output_hash"),
             "ops_hash": ops_hash,
+            "ml_live_hash": ml_live_hash,
             "n_frames": n_frames,
             "quality_grade": grade or None,
             "git_commit": git_commit,
@@ -748,6 +752,7 @@ def publish_decision_card(
             event_id,
             ops_m,
             ml_metrics=ml_m,
+            ml_live_metrics=ml_live_m,
             open_metrics=open_m,
             require_ops_for_go=require_ops_for_go,
             decision_policy=decision_policy or "field_ops",

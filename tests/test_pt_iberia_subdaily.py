@@ -212,3 +212,44 @@ def test_pt_resolves_windows_backslash_manifest_paths_in_dataset_root(tmp_path: 
     va_ds = PTIrregularDataset(data_root, split="val", terrain_dir=None, cov_stats=tr_ds.cov_stats, crop_size=None)
     assert len(tr_ds) == 1
     assert len(va_ds) == 1
+
+
+def test_pt_area_preserving_downsample_and_per_sample_dth_and_d4_wh() -> None:
+    import torch
+
+    from scripts.train_track1_pt_iberia import (
+        _apply_d4_vec_tensor,
+        _downsample_bool_2x,
+        _rebuild_single_horizon_track1,
+    )
+
+    # Sparse 1px diagonal must NOT balloon 4x under majority/count>=2 downsampling
+    diag = np.zeros((8, 8), dtype=bool)
+    diag[2, 2] = True
+    diag[4, 4:6] = True
+    down = _downsample_bool_2x(diag)
+    assert int(down.sum()) == 1  # (4,4:6) survives as 2/4; isolated (2,2) pruned when not only active pixel
+
+    tiny = np.zeros((8, 8), dtype=bool)
+    tiny[1, 1] = True
+    assert int(_downsample_bool_2x(tiny).sum()) == 1  # empty-fallback preserves tiny ignition
+
+    # D4 transform consistency between w_xy and weather_horizon[0:2]
+    w_xy = torch.tensor([[[1.5]], [[-0.5]]], dtype=torch.float32)
+    wh = torch.tensor([[1.5, -0.5, 0.2, -0.3]], dtype=torch.float32)
+    for op in range(8):
+        w_rot = _apply_d4_vec_tensor(w_xy, ((0, 1),), op)
+        wh_rot = _apply_d4_vec_tensor(wh[:, 0:2].reshape(2, 1, 1), ((0, 1),), op)
+        assert torch.allclose(w_rot[:, 0, 0], wh_rot[:, 0, 0], atol=1e-6)
+
+    # Both RH-NBNet and HJ-NBNet accept per-sample [B, 1] dt_h tensors directly
+    x = torch.randn(2, 19, 24, 24)
+    cur = torch.zeros(2, 1, 24, 24)
+    cur[:, :, 10:14, 10:14] = 1.0
+    cand = torch.ones(2, 1, 24, 24) - cur
+    dt_vec = torch.tensor([[1.0], [2.5]], dtype=torch.float32)
+    for arch in ("rh_nbnet", "hj_nbnet"):
+        m = _rebuild_single_horizon_track1(arch, base_channels=12, control_mode="none", covariate_dropout=0.0)
+        out = m(x, cur, cand, horizons=dt_vec)
+        assert out["marginal_prob"].shape == (2, 1, 24, 24)
+        assert torch.isfinite(out["marginal_prob"]).all()

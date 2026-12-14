@@ -7,6 +7,7 @@ import torch
 from wildfire_front.ml.physics_eikonal import (
     DifferentiableRandersEikonal,
     RandersEikonalFunction,
+    RandersEikonalSellingFunction,
     RandersFinslerMetricProjection,
     analytical_elliptical_arrival_time,
     arrival_time_to_tsdf,
@@ -116,3 +117,60 @@ def test_zero_init_eikonal_has_live_tsdf_gradients_and_4d_speed_helper() -> None
     s_mask[:, :, 5:7, 5:7] = 1.0
     arr2 = solve_eikonal_from_speed_and_drift(speed_4d, drift, s_mask, num_iters=16)
     assert arr2.shape == (1, 1, 12, 12) and torch.isfinite(arr2).all()
+
+
+def test_selling20_analytical_accuracy_gradcheck_and_eigen_proj() -> None:
+    height, width = 33, 33
+    seed = torch.zeros(1, 1, height, width, dtype=torch.float64)
+    seed[:, :, 16, 16] = 1.0
+    raw = torch.zeros(1, 5, height, width, dtype=torch.float64)
+    raw[:, 0] = -1.6
+    raw[:, 1] = 0.7
+    raw[:, 2] = -0.7
+    raw[:, 3] = 0.45
+    raw[:, 4] = -0.35
+
+    solver = DifferentiableRandersEikonal(
+        dx=1.0, t_max=500.0, num_iters=40, solver_mode="selling20"
+    ).double()
+    arrival, g_tensor, b_vec = solver(raw, seed)
+    exact = analytical_elliptical_arrival_time(
+        height,
+        width,
+        16,
+        16,
+        g_tensor=(
+            float(g_tensor[0, 0, 0, 0, 0]),
+            float(g_tensor[0, 0, 1, 0, 0]),
+            float(g_tensor[0, 1, 1, 0, 0]),
+        ),
+        b_vec=(float(b_vec[0, 0, 0, 0]), float(b_vec[0, 1, 0, 0])),
+        dx=1.0,
+    )
+    mask = (
+        (torch.arange(height)[:, None] - 16)
+        .abs()
+        .maximum((torch.arange(width)[None, :] - 16).abs())
+        <= 10
+    )
+    rel_err = ((arrival[0, 0][mask] - exact[mask]).abs() / exact[mask].clamp_min(1.0)).mean()
+    assert float(rel_err) < 0.03
+
+    torch.manual_seed(17)
+    h_s, w_s = 7, 7
+    seed_s = torch.zeros(1, 1, h_s, w_s, dtype=torch.float64)
+    seed_s[:, :, 3, 3] = 1.0
+    g_s = torch.zeros(1, 2, 2, h_s, w_s, dtype=torch.float64)
+    g_s[:, 0, 0] = 1.35
+    g_s[:, 0, 1] = 0.18
+    g_s[:, 1, 0] = 0.18
+    g_s[:, 1, 1] = 0.92
+    g_s = (0.5 * (g_s + g_s.transpose(1, 2))).detach().requires_grad_(True)
+    b_s = (0.11 * torch.randn(1, 2, h_s, w_s, dtype=torch.float64)).detach().requires_grad_(True)
+    assert torch.autograd.gradcheck(
+        lambda g_in, b_in: RandersEikonalSellingFunction.apply(g_in, b_in, seed_s, 1.0, 40.0, 16),
+        (g_s, b_s),
+        eps=1e-6,
+        atol=1e-4,
+        rtol=1e-3,
+    )

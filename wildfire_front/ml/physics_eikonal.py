@@ -70,6 +70,8 @@ class RandersFinslerMetricProjection(nn.Module):
         max_speed: float = 12.0,
         init_slowness: float = 0.75,
         max_drift_ratio: float = 0.85,
+        eigen_proj: bool = False,
+        logit_gain: float = 1.0,
     ) -> None:
         super().__init__()
         if not 0.0 < min_speed < max_speed:
@@ -85,6 +87,8 @@ class RandersFinslerMetricProjection(nn.Module):
         self.log_s_span = log_s_max - log_s_min
         self.init_logit_bias = float(torch.logit(torch.tensor(p0)).item())
         self.max_drift_ratio = float(max_drift_ratio)
+        self.eigen_proj = bool(eigen_proj)
+        self.logit_gain = float(logit_gain)
 
     def forward(self, raw_params: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if raw_params.ndim != 4 or raw_params.shape[1] != 5:
@@ -95,6 +99,43 @@ class RandersFinslerMetricProjection(nn.Module):
         work_dtype = torch.float64 if raw_params.dtype == torch.float64 else torch.float32
         with torch.amp.autocast(raw_params.device.type, enabled=False):
             p = raw_params.to(dtype=work_dtype)
+            if self.eigen_proj:
+                m00 = p[:, 0]
+                m01 = p[:, 1]
+                m11 = p[:, 2]
+                mu = 0.5 * (m00 + m11)
+                delta = 0.5 * (m00 - m11)
+                r = torch.sqrt(delta * delta + m01 * m01 + 1e-12)
+                s_plus = torch.exp(
+                    self.log_s_min
+                    + self.log_s_span * torch.sigmoid(self.logit_gain * (mu + r) + self.init_logit_bias)
+                )
+                s_minus = torch.exp(
+                    self.log_s_min
+                    + self.log_s_span * torch.sigmoid(self.logit_gain * (mu - r) + self.init_logit_bias)
+                )
+                sr_mean = 0.5 * (s_plus + s_minus)
+                sr_diff = 0.5 * (s_plus - s_minus)
+                dir_d = delta / r
+                dir_o = m01 / r
+                sr00 = sr_mean + sr_diff * dir_d
+                sr01 = sr_diff * dir_o
+                sr11 = sr_mean - sr_diff * dir_d
+                g00 = sr00 * sr00 + sr01 * sr01
+                g01 = sr00 * sr01 + sr01 * sr11
+                g11 = sr01 * sr01 + sr11 * sr11
+                row0 = torch.stack((g00, g01), dim=1)
+                row1 = torch.stack((g01, g11), dim=1)
+                g_tensor = torch.stack((row0, row1), dim=1)
+                u_raw = p[:, 3:5]
+                u_norm = torch.sqrt((u_raw * u_raw).sum(dim=1, keepdim=True) + 1e-12)
+                scale = self.max_drift_ratio * torch.tanh(u_norm) / u_norm
+                u = u_raw * scale
+                bx = sr00 * u[:, 0] + sr01 * u[:, 1]
+                by = sr01 * u[:, 0] + sr11 * u[:, 1]
+                b_vec = torch.stack((bx, by), dim=1)
+                return g_tensor, b_vec
+
             # Log-slowness parameterization keeps init_slowness (~0.75 h/px) inside live TSDF gradient band
             l00 = torch.exp(self.log_s_min + self.log_s_span * torch.sigmoid(p[:, 0] + self.init_logit_bias))
             l11 = torch.exp(self.log_s_min + self.log_s_span * torch.sigmoid(p[:, 2] + self.init_logit_bias))
@@ -344,6 +385,363 @@ class RandersEikonalFunction(torch.autograd.Function):
         return grad_g.to(dtype=in_dtype), grad_b.to(dtype=in_dtype), None, None, None, None
 
 
+_MAX_SELLING_RADIUS: int = 12
+_NEAR_SELLING_RADIUS: int = 3
+_NUM_SELLING_STEPS: int = 16
+_NUM_SELLING_SIMPLICES: int = 20
+
+_RING8_XY: tuple[tuple[float, float], ...] = (
+    (1.0, 0.0),
+    (1.0, 1.0),
+    (0.0, 1.0),
+    (-1.0, 1.0),
+    (-1.0, 0.0),
+    (-1.0, -1.0),
+    (0.0, -1.0),
+    (1.0, -1.0),
+)
+_RING8_AX: tuple[float, ...] = tuple(pt[0] for pt in _RING8_XY)
+_RING8_AY: tuple[float, ...] = tuple(pt[1] for pt in _RING8_XY)
+_RING8_BX: tuple[float, ...] = tuple(_RING8_XY[(k + 1) % 8][0] for k in range(8))
+_RING8_BY: tuple[float, ...] = tuple(_RING8_XY[(k + 1) % 8][1] for k in range(8))
+
+
+def _build_selling_hybrid_stencil(
+    g_tensor: torch.Tensor,
+    b_vec: torch.Tensor,
+    *,
+    dx: float,
+    max_radius: int = _MAX_SELLING_RADIUS,
+) -> tuple[torch.Tensor, ...]:
+    """Compute Selling-reduced 12 acute simplices (far + near<=3) + 8 1-ring simplices (20 total)."""
+    batch, _, _, height, width = g_tensor.shape
+    dtype = g_tensor.dtype
+    device = g_tensor.device
+
+    g00 = g_tensor[:, 0, 0]
+    g01 = 0.5 * (g_tensor[:, 0, 1] + g_tensor[:, 1, 0])
+    g11 = g_tensor[:, 1, 1]
+
+    v0x = torch.ones((batch, height, width), dtype=dtype, device=device)
+    v0y = torch.zeros((batch, height, width), dtype=dtype, device=device)
+    v1x = torch.zeros((batch, height, width), dtype=dtype, device=device)
+    v1y = torch.ones((batch, height, width), dtype=dtype, device=device)
+    v2x = -v0x - v1x
+    v2y = -v0y - v1y
+
+    u0x, u0y = v0x, v0y
+    u1x, u1y = v1x, v1y
+    u2x, u2y = v2x, v2y
+
+    r_lim = float(max_radius)
+    r_near = float(_NEAR_SELLING_RADIUS)
+    for _ in range(_NUM_SELLING_STEPS):
+        d01 = g00 * v0x * v1x + g01 * (v0x * v1y + v0y * v1x) + g11 * v0y * v1y
+        d12 = g00 * v1x * v2x + g01 * (v1x * v2y + v1y * v2x) + g11 * v1y * v2y
+        d20 = g00 * v2x * v0x + g01 * (v2x * v0y + v2y * v0x) + g11 * v2y * v0y
+
+        dots = torch.stack((d01, d12, d20), dim=1)
+        max_dot, pair_idx = torch.max(dots, dim=1)
+        active = max_dot > 1e-12
+        # Never force a CUDA stream sync in GPU forward; 16 masked iterations finish in <0.1 ms
+        if not g_tensor.is_cuda and not bool(active.any()):
+            break
+
+        m0 = active & (pair_idx == 0)
+        m1 = active & (pair_idx == 1)
+        m2 = active & (pair_idx == 2)
+
+        n_v0x = torch.where(m0, v0x - v1x, v0x)
+        n_v0y = torch.where(m0, v0y - v1y, v0y)
+        n_v1x = v1x
+        n_v1y = v1y
+        n_v2x = torch.where(m0, -v0x, v2x)
+        n_v2y = torch.where(m0, -v0y, v2y)
+
+        n_v0x = torch.where(m1, -v1x, n_v0x)
+        n_v0y = torch.where(m1, -v1y, n_v0y)
+        n_v1x = torch.where(m1, v1x - v2x, n_v1x)
+        n_v1y = torch.where(m1, v1y - v2y, n_v1y)
+
+        n_v1x = torch.where(m2, -v2x, n_v1x)
+        n_v1y = torch.where(m2, -v2y, n_v1y)
+        n_v2x = torch.where(m2, v2x - v0x, n_v2x)
+        n_v2y = torch.where(m2, v2y - v0y, n_v2y)
+
+        in_bounds = (
+            (n_v0x.abs() <= r_lim)
+            & (n_v0y.abs() <= r_lim)
+            & (n_v1x.abs() <= r_lim)
+            & (n_v1y.abs() <= r_lim)
+            & (n_v2x.abs() <= r_lim)
+            & (n_v2y.abs() <= r_lim)
+        )
+        v0x = torch.where(in_bounds, n_v0x, v0x)
+        v0y = torch.where(in_bounds, n_v0y, v0y)
+        v1x = torch.where(in_bounds, n_v1x, v1x)
+        v1y = torch.where(in_bounds, n_v1y, v1y)
+        v2x = torch.where(in_bounds, n_v2x, v2x)
+        v2y = torch.where(in_bounds, n_v2y, v2y)
+
+        in_near = (
+            (n_v0x.abs() <= r_near)
+            & (n_v0y.abs() <= r_near)
+            & (n_v1x.abs() <= r_near)
+            & (n_v1y.abs() <= r_near)
+            & (n_v2x.abs() <= r_near)
+            & (n_v2y.abs() <= r_near)
+        )
+        u0x = torch.where(in_near, n_v0x, u0x)
+        u0y = torch.where(in_near, n_v0y, u0y)
+        u1x = torch.where(in_near, n_v1x, u1x)
+        u1y = torch.where(in_near, n_v1y, u1y)
+        u2x = torch.where(in_near, n_v2x, u2x)
+        u2y = torch.where(in_near, n_v2y, u2y)
+
+    s_ax = torch.stack((v0x, -v2x, v1x, -v0x, v2x, -v1x, u0x, -u2x, u1x, -u0x, u2x, -u1x), dim=1)
+    s_ay = torch.stack((v0y, -v2y, v1y, -v0y, v2y, -v1y, u0y, -u2y, u1y, -u0y, u2y, -u1y), dim=1)
+    s_bx = torch.stack((-v2x, v1x, -v0x, v2x, -v1x, v0x, -u2x, u1x, -u0x, u2x, -u1x, u0x), dim=1)
+    s_by = torch.stack((-v2y, v1y, -v0y, v2y, -v1y, v0y, -u2y, u1y, -u0y, u2y, -u1y, u0y), dim=1)
+
+    r_ax = torch.tensor(_RING8_AX, dtype=dtype, device=device).view(1, 8, 1, 1).expand(batch, 8, height, width)
+    r_ay = torch.tensor(_RING8_AY, dtype=dtype, device=device).view(1, 8, 1, 1).expand(batch, 8, height, width)
+    r_bx = torch.tensor(_RING8_BX, dtype=dtype, device=device).view(1, 8, 1, 1).expand(batch, 8, height, width)
+    r_by = torch.tensor(_RING8_BY, dtype=dtype, device=device).view(1, 8, 1, 1).expand(batch, 8, height, width)
+
+    yax_int = torch.cat((s_ax, r_ax), dim=1)
+    yay_int = torch.cat((s_ay, r_ay), dim=1)
+    ybx_int = torch.cat((s_bx, r_bx), dim=1)
+    yby_int = torch.cat((s_by, r_by), dim=1)
+
+    yax = yax_int * dx
+    yay = yay_int * dx
+    dvx = (ybx_int - yax_int) * dx
+    dvy = (yby_int - yay_int) * dx
+
+    g00_u = g00.unsqueeze(1)
+    g01_u = g01.unsqueeze(1)
+    g11_u = g11.unsqueeze(1)
+    bx_u = b_vec[:, 0].unsqueeze(1)
+    by_u = b_vec[:, 1].unsqueeze(1)
+
+    c0 = torch.clamp(g00_u * (yax * yax) + 2.0 * g01_u * (yax * yay) + g11_u * (yay * yay), min=1e-18)
+    c1 = g00_u * (yax * dvx) + g01_u * (yax * dvy + yay * dvx) + g11_u * (yay * dvy)
+    c2 = torch.clamp(g00_u * (dvx * dvx) + 2.0 * g01_u * (dvx * dvy) + g11_u * (dvy * dvy), min=1e-18)
+    disc = torch.clamp(c0 * c2 - c1 * c1, min=1e-18)
+    sqrt_c2 = torch.sqrt(c2)
+    b_ya = bx_u * yax + by_u * yay
+    b_dv = bx_u * dvx + by_u * dvy
+    cost_a = b_ya + torch.sqrt(c0)
+    cost_b = b_ya + b_dv + torch.sqrt(torch.clamp(c0 + 2.0 * c1 + c2, min=1e-18))
+
+    pad_w = width + 2 * max_radius
+    iy = torch.arange(height, device=device, dtype=torch.long).view(1, 1, height, 1) + max_radius
+    ix = torch.arange(width, device=device, dtype=torch.long).view(1, 1, 1, width) + max_radius
+    na_y = iy - yay_int.round().to(dtype=torch.long)
+    na_x = ix - yax_int.round().to(dtype=torch.long)
+    nb_y = iy - yby_int.round().to(dtype=torch.long)
+    nb_x = ix - ybx_int.round().to(dtype=torch.long)
+    idx_a = (na_y * pad_w + na_x).reshape(batch, _NUM_SELLING_SIMPLICES * height * width)
+    idx_b = (nb_y * pad_w + nb_x).reshape(batch, _NUM_SELLING_SIMPLICES * height * width)
+
+    return yax, yay, dvx, dvy, c0, c1, c2, disc, sqrt_c2, b_ya, b_dv, cost_a, cost_b, idx_a, idx_b
+
+
+def _solve_hopf_lax_selling_step(
+    arrival_t: torch.Tensor,
+    padded_buf: torch.Tensor,
+    seed_mask: torch.Tensor,
+    zero: torch.Tensor,
+    *,
+    t_max: float,
+    max_radius: int,
+    stencil: tuple[torch.Tensor, ...],
+    need_winners: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Vectorized Hopf-Lax step over the 20 Selling-hybrid simplices with single-sqrt interior evaluation."""
+    batch, height, width = arrival_t.shape
+    yax, yay, dvx, dvy, c0, c1, c2, disc, sqrt_c2, b_ya, b_dv, cost_a, cost_b, idx_a, idx_b = stencil
+
+    padded_buf[:, max_radius : max_radius + height, max_radius : max_radius + width] = arrival_t
+    flat_pad = padded_buf.view(batch, -1)
+    ta = torch.gather(flat_pad, 1, idx_a).view(batch, _NUM_SELLING_SIMPLICES, height, width)
+    tb = torch.gather(flat_pad, 1, idx_b).view(batch, _NUM_SELLING_SIMPLICES, height, width)
+
+    alpha = (tb - ta) + b_dv
+    denom = torch.clamp(c2 - alpha * alpha, min=1e-18)
+    rad = torch.sqrt(disc / denom)
+    theta_unc = (-alpha * rad - c1) / c2
+
+    if not need_winners:
+        end_cand = torch.minimum(ta + cost_a, tb + cost_b)
+        int_valid = (alpha.abs() < sqrt_c2) & (theta_unc > 0.0) & (theta_unc < 1.0)
+        int_cand = ta + b_ya + theta_unc * alpha + rad
+        cand_t = torch.where(int_valid, int_cand, end_cand)
+        min_vals = torch.amin(cand_t, dim=1)
+        updated = torch.minimum(arrival_t, torch.clamp(min_vals, min=0.0, max=t_max))
+        updated = torch.where(seed_mask, zero, updated)
+        return updated, None, None, None
+
+    endpoint_theta = torch.where(alpha >= 0.0, torch.zeros_like(alpha), torch.ones_like(alpha))
+    theta = torch.where(alpha.abs() < sqrt_c2, torch.clamp(theta_unc, 0.0, 1.0), endpoint_theta)
+    quad = torch.clamp(c0 + theta * (2.0 * c1 + theta * c2), min=1e-18)
+    cand_t = ta + b_ya + theta * alpha + torch.sqrt(quad)
+
+    min_vals, best_tri = torch.min(cand_t, dim=1)
+    gather_idx = best_tri.unsqueeze(1)
+    best_theta = torch.gather(theta, 1, gather_idx).squeeze(1)
+    best_yax = torch.gather(yax, 1, gather_idx).squeeze(1)
+    best_yay = torch.gather(yay, 1, gather_idx).squeeze(1)
+    best_dvx = torch.gather(dvx, 1, gather_idx).squeeze(1)
+    best_dvy = torch.gather(dvy, 1, gather_idx).squeeze(1)
+    best_y = torch.stack((best_yax + best_theta * best_dvx, best_yay + best_theta * best_dvy), dim=1)
+
+    updated = torch.minimum(arrival_t, torch.clamp(min_vals, min=0.0, max=t_max))
+    updated = torch.where(seed_mask, zero, updated)
+    return updated, best_tri, best_theta, best_y
+
+
+class RandersEikonalSellingFunction(torch.autograd.Function):
+    """Exact implicit differentiation over the 20-simplex Selling-reduced Randers-Finsler Eikonal PDE."""
+
+    @staticmethod
+    def forward(
+        ctx: torch.autograd.function.FunctionCtx,
+        g_tensor: torch.Tensor,
+        b_vec: torch.Tensor,
+        seed_mask: torch.Tensor,
+        dx: float,
+        t_max: float,
+        num_iters: int,
+    ) -> torch.Tensor:
+        work_dtype = torch.float64 if g_tensor.dtype == torch.float64 else torch.float32
+        g_w = g_tensor.to(dtype=work_dtype)
+        b_w = b_vec.to(dtype=work_dtype)
+        seed_bool = seed_mask > 0.5
+        batch, _, height, width = seed_bool.shape
+        seed_2d = seed_bool.squeeze(1)
+
+        max_radius = _MAX_SELLING_RADIUS
+        arrival = torch.full((batch, height, width), float(t_max), dtype=work_dtype, device=g_w.device)
+        zero = torch.zeros((), dtype=work_dtype, device=g_w.device)
+        arrival = torch.where(seed_2d, zero, arrival)
+        padded_buf = torch.full(
+            (batch, height + 2 * max_radius, width + 2 * max_radius),
+            float(t_max),
+            dtype=work_dtype,
+            device=g_w.device,
+        )
+
+        with torch.no_grad():
+            stencil = _build_selling_hybrid_stencil(g_w, b_w, dx=float(dx), max_radius=max_radius)
+            tol = 1e-12 if work_dtype == torch.float64 else 1e-6
+            for step in range(int(num_iters)):
+                prev = arrival
+                arrival, _, _, _ = _solve_hopf_lax_selling_step(
+                    arrival,
+                    padded_buf,
+                    seed_2d,
+                    zero,
+                    t_max=float(t_max),
+                    max_radius=max_radius,
+                    stencil=stencil,
+                    need_winners=False,
+                )
+                if (
+                    not g_w.is_cuda
+                    and step >= 11
+                    and (step & 3) == 3
+                    and float((prev - arrival).abs().max()) < tol
+                ):
+                    break
+
+            arrival, best_tri, best_theta, best_y = _solve_hopf_lax_selling_step(
+                arrival,
+                padded_buf,
+                seed_2d,
+                zero,
+                t_max=float(t_max),
+                max_radius=max_radius,
+                stencil=stencil,
+                need_winners=True,
+            )
+            assert best_tri is not None and best_theta is not None and best_y is not None
+            idx_a_4d = stencil[13].view(batch, _NUM_SELLING_SIMPLICES, height, width)
+            idx_b_4d = stencil[14].view(batch, _NUM_SELLING_SIMPLICES, height, width)
+            gather_k = best_tri.unsqueeze(1)
+            win_idx_a = torch.gather(idx_a_4d, 1, gather_k).squeeze(1).reshape(batch, height * width)
+            win_idx_b = torch.gather(idx_b_4d, 1, gather_k).squeeze(1).reshape(batch, height * width)
+
+        ctx.save_for_backward(g_w, b_w, arrival, seed_2d, win_idx_a, win_idx_b, best_theta, best_y)
+        ctx.t_max = float(t_max)  # type: ignore[attr-defined]
+        ctx.num_iters = int(num_iters)  # type: ignore[attr-defined]
+        ctx.max_radius = max_radius  # type: ignore[attr-defined]
+        ctx.in_dtype = g_tensor.dtype  # type: ignore[attr-defined]
+        return arrival.unsqueeze(1).to(dtype=g_tensor.dtype)
+
+    @staticmethod
+    def backward(
+        ctx: torch.autograd.function.FunctionCtx,
+        grad_arrival: torch.Tensor,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None, None, None, None, None]:
+        g_w, b_w, arrival, seed_2d, win_idx_a, win_idx_b, best_theta, best_y = ctx.saved_tensors  # type: ignore[attr-defined]
+        t_max: float = ctx.t_max  # type: ignore[attr-defined]
+        num_iters: int = ctx.num_iters  # type: ignore[attr-defined]
+        max_radius: int = ctx.max_radius  # type: ignore[attr-defined]
+        in_dtype: torch.dtype = ctx.in_dtype  # type: ignore[attr-defined]
+
+        batch, height, width = arrival.shape
+        pad_h = height + 2 * max_radius
+        pad_w = width + 2 * max_radius
+
+        grad_out = grad_arrival.squeeze(1).to(dtype=g_w.dtype)
+        active_mask = (~seed_2d) & (arrival < (t_max - 1e-5))
+        grad_out = torch.where(active_mask, grad_out, torch.zeros_like(grad_out))
+
+        adj = grad_out.clone()
+        w_a_coeff = torch.where(active_mask, 1.0 - best_theta, torch.zeros_like(best_theta))
+        w_b_coeff = torch.where(active_mask, best_theta, torch.zeros_like(best_theta))
+        padded_adj = torch.zeros((batch, pad_h * pad_w), dtype=g_w.dtype, device=g_w.device)
+        tol = 1e-12 if g_w.dtype == torch.float64 else 1e-6
+
+        for step in range(num_iters):
+            prev_adj = adj
+            w_a = (adj * w_a_coeff).reshape(batch, height * width)
+            w_b = (adj * w_b_coeff).reshape(batch, height * width)
+            padded_adj.zero_()
+            padded_adj.scatter_add_(1, win_idx_a, w_a)
+            padded_adj.scatter_add_(1, win_idx_b, w_b)
+            interior_adj = padded_adj.view(batch, pad_h, pad_w)[
+                :, max_radius : max_radius + height, max_radius : max_radius + width
+            ]
+            adj = torch.where(active_mask, grad_out + interior_adj, torch.zeros_like(interior_adj))
+            if (
+                not g_w.is_cuda
+                and step >= 15
+                and (step & 3) == 3
+                and float((adj - prev_adj).abs().max()) < tol
+            ):
+                break
+
+        yx = best_y[:, 0]
+        yy = best_y[:, 1]
+        g00 = g_w[:, 0, 0]
+        g01 = 0.5 * (g_w[:, 0, 1] + g_w[:, 1, 0])
+        g11 = g_w[:, 1, 1]
+        quad = torch.clamp(g00 * (yx * yx) + 2.0 * g01 * (yx * yy) + g11 * (yy * yy), min=1e-18)
+        scale = torch.where(active_mask, adj / (2.0 * torch.sqrt(quad)), torch.zeros_like(adj))
+
+        grad_g = torch.zeros_like(g_w)
+        grad_g[:, 0, 0] = scale * (yx * yx)
+        grad_g[:, 0, 1] = scale * (yx * yy)
+        grad_g[:, 1, 0] = scale * (yy * yx)
+        grad_g[:, 1, 1] = scale * (yy * yy)
+
+        adj_active = torch.where(active_mask, adj, torch.zeros_like(adj))
+        grad_b = torch.stack((adj_active * yx, adj_active * yy), dim=1)
+        return grad_g.to(dtype=in_dtype), grad_b.to(dtype=in_dtype), None, None, None, None
+
+
 class DifferentiableRandersEikonal(nn.Module):
     """Differentiable GPU/CPU Randers-Finsler Eikonal solver with TSDF level-set head."""
 
@@ -356,17 +754,23 @@ class DifferentiableRandersEikonal(nn.Module):
         min_speed: float = 0.05,
         max_speed: float = 12.0,
         max_drift_ratio: float = 0.85,
+        solver_mode: str = "compass8",
     ) -> None:
         super().__init__()
         if dx <= 0.0 or t_max <= 0.0 or num_iters < 1:
             raise ValueError("dx, t_max, and num_iters must be positive")
+        if solver_mode not in {"compass8", "selling20"}:
+            raise ValueError(f"Unsupported solver_mode={solver_mode!r}; expected 'compass8' or 'selling20'")
         self.dx = float(dx)
         self.t_max = float(t_max)
         self.num_iters = int(num_iters)
+        self.solver_mode = str(solver_mode)
         self.projection = RandersFinslerMetricProjection(
             min_speed=min_speed,
             max_speed=max_speed,
             max_drift_ratio=max_drift_ratio,
+            eigen_proj=(self.solver_mode == "selling20"),
+            logit_gain=1.0,
         )
 
     def forward(
@@ -384,7 +788,8 @@ class DifferentiableRandersEikonal(nn.Module):
         if raw_params.dtype == torch.float64:
             g_tensor = g_tensor.double()
             b_vec = b_vec.double()
-        arrival = RandersEikonalFunction.apply(g_tensor, b_vec, seed_mask, self.dx, self.t_max, iters)
+        fn = RandersEikonalSellingFunction if self.solver_mode == "selling20" else RandersEikonalFunction
+        arrival = fn.apply(g_tensor, b_vec, seed_mask, self.dx, self.t_max, iters)
         assert isinstance(arrival, torch.Tensor)
         return arrival, g_tensor, b_vec
 
@@ -483,6 +888,7 @@ def solve_eikonal_from_speed_and_drift(
 __all__ = [
     "DifferentiableRandersEikonal",
     "RandersEikonalFunction",
+    "RandersEikonalSellingFunction",
     "RandersFinslerMetricProjection",
     "analytical_elliptical_arrival_time",
     "arrival_time_to_tsdf",
