@@ -251,9 +251,13 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
         raw_covs: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         for row in rows:
             cid = str(row["id"])
-            npz_path = dataset_root / Path(str(row["path"])).name
+            raw_path = str(row.get("path", "")).replace("\\", "/")
+            npz_name = raw_path.rsplit("/", 1)[-1] if raw_path else f"{cid}.npz"
+            npz_path = dataset_root / npz_name
             if not npz_path.is_file():
-                npz_path = ROOT / Path(str(row["path"]))
+                npz_path = dataset_root / f"{cid}.npz"
+            if not npz_path.is_file() and raw_path:
+                npz_path = ROOT / Path(raw_path)
             with np.load(npz_path, allow_pickle=False) as arr:
                 history = arr["history"].astype(bool)
                 targets = arr["targets"].astype(bool)

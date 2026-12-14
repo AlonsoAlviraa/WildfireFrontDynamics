@@ -10,6 +10,7 @@ import pytest
 
 from scripts.train_track1_pt_iberia import (
     PT_SEALED_TEST_YEAR,
+    PTIrregularDataset,
     SkadiTerrainSampler,
     assert_pt_split_sealed,
 )
@@ -175,3 +176,39 @@ def test_skadi_sampler_real_portugal_tile_and_pt_train_smoke(tmp_path: Path) -> 
         assert rep["test_evaluated"] is False
         assert rep["sealed_test_year"] == 2024
         assert set(rep["inference_controls"].keys()) == {"none", "constant", "shuffled"}
+
+
+def test_pt_resolves_windows_backslash_manifest_paths_in_dataset_root(tmp_path: Path) -> None:
+    data_root = tmp_path / "pt_win_paths"
+    data_root.mkdir()
+    c_tr = _write_synthetic_pt_case(
+        data_root,
+        "TrWin_1",
+        "TrWin",
+        "train",
+        ["2020-08-01T14:00:00", "2020-08-01T15:00:00"],
+        ["2020-08-01T16:00:00"],
+        [1.0],
+    )
+    c_va = _write_synthetic_pt_case(
+        data_root,
+        "VaWin_1",
+        "VaWin",
+        "val",
+        ["2022-08-05T15:00:00", "2022-08-05T16:00:00"],
+        ["2022-08-05T17:00:00"],
+        [1.0],
+    )
+    c_tr["path"] = r"outputs\hourly_pt_irregular_v1\TrWin_1.npz"
+    c_va["path"] = r"C:\nonexistent\outputs\hourly_pt_irregular_v1\VaWin_1.npz"
+    manifest = {
+        "test_contents_opened": False,
+        "events": [{"event": "TrWin", "split": "train"}, {"event": "VaWin", "split": "val"}],
+        "cases": [c_tr, c_va],
+    }
+    (data_root / "DATASET.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    tr_ds = PTIrregularDataset(data_root, split="train", terrain_dir=None, crop_size=32)
+    va_ds = PTIrregularDataset(data_root, split="val", terrain_dir=None, cov_stats=tr_ds.cov_stats, crop_size=None)
+    assert len(tr_ds) == 1
+    assert len(va_ds) == 1
