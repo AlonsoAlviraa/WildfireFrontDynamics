@@ -46,6 +46,20 @@ def _log(msg: str) -> None:
     print(f"[{time.strftime('%H:%M:%S', time.gmtime())} UTC] {msg}", flush=True)
 
 
+def _retry_sleep_seconds(attempt: int, exc: Exception) -> float:
+    """Compute retry delay respecting HTTP Retry-After when available."""
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) or getattr(exc, "headers", None)
+    if headers is not None:
+        raw = headers.get("Retry-After")
+        if raw is not None:
+            try:
+                return max(2.0, min(120.0, float(str(raw).strip())))
+            except ValueError:
+                pass
+    return min(60.0, 2.0 * (1.6 ** max(0, int(attempt) - 1)))
+
+
 class HTTPRangeFile(io.RawIOBase):
     """Seekable HTTP Range reader with Keep-Alive (`requests`) + Zip64 compatibility."""
 
@@ -53,9 +67,9 @@ class HTTPRangeFile(io.RawIOBase):
         self,
         url: str,
         *,
-        chunk_size: int = 4 * 1024 * 1024,
-        timeout: float = 45.0,
-        max_retries: int = 6,
+        chunk_size: int = 16 * 1024 * 1024,
+        timeout: float = 60.0,
+        max_retries: int = 12,
     ) -> None:
         self.url = url
         self.chunk_size = max(65536, int(chunk_size))
@@ -65,29 +79,38 @@ class HTTPRangeFile(io.RawIOBase):
         self._cache_start = 0
         self._cache_data = b""
         self._session: Any = None
-        try:
-            import requests
+        self._reset_session()
 
-            self._session = requests.Session()
-            self._session.headers.update({"User-Agent": "WFD-WSTS-Stager/1.0"})
-        except Exception:
-            self._session = None
-
-        if self._session is not None:
-            resp = self._session.get(url, headers={"Range": "bytes=0-0"}, timeout=self.timeout)
-            resp.raise_for_status()
-            self.final_url = str(resp.url)
-            content_range = str(resp.headers.get("Content-Range", ""))
-            status_code = int(resp.status_code)
-            resp.close()
-        else:
-            req = urllib.request.Request(
-                url, headers={"Range": "bytes=0-0", "User-Agent": "WFD-WSTS-Stager/1.0"}
-            )
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                self.final_url = resp.geturl()
-                content_range = str(resp.headers.get("Content-Range", ""))
-                status_code = int(resp.status)
+        last_exc: Exception | None = None
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                if self._session is not None:
+                    resp = self._session.get(url, headers={"Range": "bytes=0-0"}, timeout=self.timeout)
+                    resp.raise_for_status()
+                    self.final_url = str(resp.url)
+                    content_range = str(resp.headers.get("Content-Range", ""))
+                    status_code = int(resp.status_code)
+                    resp.close()
+                else:
+                    req = urllib.request.Request(
+                        url, headers={"Range": "bytes=0-0", "User-Agent": "WFD-WSTS-Stager/1.0"}
+                    )
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        self.final_url = resp.geturl()
+                        content_range = str(resp.headers.get("Content-Range", ""))
+                        status_code = int(resp.status)
+                break
+            except Exception as exc:
+                last_exc = exc
+                self._reset_session()
+                if attempt >= self.max_retries:
+                    raise RuntimeError(
+                        f"Failed HTTP Range probe for {url!r} after {self.max_retries} attempts"
+                    ) from last_exc
+                delay = _retry_sleep_seconds(attempt, exc)
+                if attempt >= 3:
+                    _log(f"HTTPRange probe retry {attempt}/{self.max_retries} ({delay:.1f}s): {exc}")
+                time.sleep(delay)
 
         if "/" not in content_range:
             self.close()
@@ -95,6 +118,19 @@ class HTTPRangeFile(io.RawIOBase):
                 f"Server did not honor HTTP Range request for {url!r} (status={status_code})"
             )
         self.size = int(content_range.rsplit("/", 1)[-1])
+
+    def _reset_session(self) -> None:
+        if self._session is not None:
+            with contextlib.suppress(Exception):
+                self._session.close()
+            self._session = None
+        try:
+            import requests
+
+            self._session = requests.Session()
+            self._session.headers.update({"User-Agent": "WFD-WSTS-Stager/1.0"})
+        except Exception:
+            self._session = None
 
     def close(self) -> None:
         if self._session is not None:
@@ -155,7 +191,13 @@ class HTTPRangeFile(io.RawIOBase):
             except Exception as exc:
                 last_exc = exc
                 if attempt < self.max_retries:
-                    time.sleep(min(20.0, float(1.5**attempt)))
+                    self._reset_session()
+                    delay = _retry_sleep_seconds(attempt, exc)
+                    if attempt >= 3:
+                        _log(
+                            f"HTTPRange {start}-{end} retry {attempt}/{self.max_retries} ({delay:.1f}s): {exc}"
+                        )
+                    time.sleep(delay)
         raise RuntimeError(f"Failed HTTP Range {start}-{end} after {self.max_retries} attempts") from last_exc
 
     def readinto(self, b: Any) -> int:
@@ -414,7 +456,7 @@ def stage_years_remotezip(
     hdf5_root: Path,
     raw_root: Path,
     url: str = ZENODO_WSTS_URL,
-    max_retries: int = 6,
+    max_retries: int = 10,
 ) -> dict[int, int]:
     """Stream ONLY requested missing years from Zenodo over HTTP Range, fire by fire."""
     pending = [
@@ -433,7 +475,7 @@ def stage_years_remotezip(
         return counts
 
     def _open_zip() -> tuple[io.BufferedReader, zipfile.ZipFile]:
-        rf = HTTPRangeFile(url, chunk_size=4 * 1024 * 1024, timeout=45.0, max_retries=max_retries)
+        rf = HTTPRangeFile(url, chunk_size=16 * 1024 * 1024, timeout=60.0, max_retries=12)
         br = io.BufferedReader(rf, buffer_size=4 * 1024 * 1024)
         return br, zipfile.ZipFile(br, "r")
 
@@ -481,7 +523,7 @@ def stage_years_remotezip(
                         _log(f"Retry {attempt}/{max_retries} for {year}/{fire_name}: {exc}")
                         zf.close()
                         br.close()
-                        time.sleep(min(25.0, float(2**attempt)))
+                        time.sleep(min(60.0, 5.0 * attempt))
                         br, zf = _open_zip()
                 fire_dir = next(iter(fire_dirs))
                 convert_fire_tifs_to_hdf5(fire_dir, out_h5, year)
