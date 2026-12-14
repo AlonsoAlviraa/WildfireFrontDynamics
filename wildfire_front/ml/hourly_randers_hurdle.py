@@ -363,17 +363,19 @@ class HJNarrowBandNet(RandersHurdleNBNet):
         self,
         spec: RHNBNetSpec = RHNBNetSpec(),
         *,
-        max_speed: float = 8.0,
+        max_speed: float = 6.0,
+        init_speed: float = 2.0,
         min_back_ratio: float = 0.0125,
         max_lb_ratio: float = 5.0,
-        cfl: float = 0.45,
-        max_substeps_per_interval: int = 40,
+        cfl: float = 0.48,
+        max_substeps_per_interval: int = 16,
     ) -> None:
         super().__init__(spec)
         del self.eikonal
         self.huygens = DifferentiableHuygensLevelSet(
             dx=spec.eikonal_dx,
             max_speed=max_speed,
+            init_speed=init_speed,
             min_back_ratio=min_back_ratio,
             max_lb_ratio=max_lb_ratio,
             cfl=cfl,

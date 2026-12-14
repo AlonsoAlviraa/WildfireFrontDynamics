@@ -124,8 +124,8 @@ class HuygensRichardsMetricProjection(nn.Module):
         self,
         *,
         min_speed: float = 0.05,
-        max_speed: float = 8.0,
-        init_speed: float = 1.35,
+        max_speed: float = 6.0,
+        init_speed: float = 2.0,
         min_back_ratio: float = 0.0125,
         max_back_ratio: float = 0.95,
         max_lb_ratio: float = 5.0,
@@ -169,14 +169,21 @@ class HuygensRichardsMetricProjection(nn.Module):
                 porosity = torch.sqrt(torch.clamp((f_b - 0.15) / 0.85, min=0.0, max=1.0))
                 r_head = r_head * porosity
 
+            ux = p[:, 3:4]
+            uy = p[:, 4:5]
+            norm_sq = ux * ux + uy * uy
+            drift_mag = torch.sqrt(norm_sq + 1e-8)
+            r_head = torch.clamp(
+                r_head * (0.75 + 0.75 * torch.sigmoid(drift_mag - 0.5)),
+                min=self.min_speed,
+                max=self.max_speed,
+            )
+
             back_frac = self.min_back_ratio + (self.max_back_ratio - self.min_back_ratio) * torch.sigmoid(p[:, 1:2])
             r_back = r_head * back_frac
             lb_ratio = 1.0 + (self.max_lb_ratio - 1.0) * torch.sigmoid(p[:, 2:3])
             r_flank = 0.5 * (r_head + r_back) / lb_ratio
 
-            ux = p[:, 3:4]
-            uy = p[:, 4:5]
-            norm_sq = ux * ux + uy * uy
             safe_ux = torch.where(norm_sq < 1e-10, torch.ones_like(ux), ux)
             safe_uy = torch.where(norm_sq < 1e-10, torch.zeros_like(uy), uy)
             inv_n = torch.rsqrt(safe_ux * safe_ux + safe_uy * safe_uy + 1e-12)
@@ -242,13 +249,13 @@ def propagate_huygens_levelset(
     horizons: tuple[float, ...] = (1.0, 2.0, 3.0),
     *,
     dx: float = 1.0,
-    cfl: float = 0.45,
-    max_substeps_per_interval: int = 40,
+    cfl: float = 0.48,
+    max_substeps_per_interval: int = 16,
     tau: float = 3.0,
 ) -> torch.Tensor:
     """Propagate signed-distance field via monotone SSPRK2 + directional LLF Huygens-Richards PDE.
 
-    Returns multi-horizon truncated SDF `torch.clamp(phi_h, -tau, tau)` of shape
+    Returns multi-horizon smooth truncated SDF `tau * tanh(phi_h / tau)` of shape
     `[B, len(horizons), H, W]`, preserving negative values inside burned region.
     """
     if phi_0.ndim != 4 or phi_0.shape[1] != 1:
@@ -320,7 +327,7 @@ def propagate_huygens_levelset(
                     dt=dt, n_steps=n_steps, dx=dx,
                 )
         t_curr = target_t
-        out_slices.append(torch.clamp(phi, min=-float(tau), max=float(tau))[:, 0])
+        out_slices.append((float(tau) * torch.tanh(phi / float(tau)))[:, 0])
 
     return torch.stack(out_slices, dim=1)
 
@@ -333,11 +340,12 @@ class DifferentiableHuygensLevelSet(nn.Module):
         *,
         dx: float = 1.0,
         min_speed: float = 0.05,
-        max_speed: float = 8.0,
+        max_speed: float = 6.0,
+        init_speed: float = 2.0,
         min_back_ratio: float = 0.0125,
         max_lb_ratio: float = 5.0,
-        cfl: float = 0.45,
-        max_substeps_per_interval: int = 40,
+        cfl: float = 0.48,
+        max_substeps_per_interval: int = 16,
         tsdf_tau: float = 3.0,
     ) -> None:
         super().__init__()
@@ -348,6 +356,7 @@ class DifferentiableHuygensLevelSet(nn.Module):
         self.projection = HuygensRichardsMetricProjection(
             min_speed=min_speed,
             max_speed=max_speed,
+            init_speed=init_speed,
             min_back_ratio=min_back_ratio,
             max_lb_ratio=max_lb_ratio,
         )
