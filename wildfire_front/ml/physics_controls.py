@@ -77,9 +77,10 @@ def sincos_pairs_to_xy_vector(
         raise ValueError(f"Expected 4D [B, C, H, W] tensor, got {tuple(tensor.shape)}")
     sin_v = torch.nan_to_num(tensor[:, sine_channel], nan=0.0, posinf=0.0, neginf=0.0)
     cos_v = torch.nan_to_num(tensor[:, cosine_channel], nan=0.0, posinf=0.0, neginf=0.0)
-    mag = torch.sqrt(sin_v * sin_v + cos_v * cos_v)
-    valid = mag > 1e-6
-    safe_mag = mag.clamp_min(1e-6)
+    sq_norm = sin_v * sin_v + cos_v * cos_v
+    valid = sq_norm > 1e-12
+    safe_sq = torch.where(valid, sq_norm, torch.ones_like(sq_norm))
+    safe_mag = torch.sqrt(safe_sq)
     vx = torch.where(valid, sin_v / safe_mag, torch.zeros_like(sin_v))
     vy = torch.where(valid, -cos_v / safe_mag, torch.zeros_like(cos_v))
     return torch.stack((vx, vy), dim=1)

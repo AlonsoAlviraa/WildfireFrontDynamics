@@ -202,6 +202,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--encoder-lr-mult", type=float, default=0.5)
     parser.add_argument("--ema-decay", type=float, default=0.996)
     parser.add_argument("--tta-views", type=int, default=4)
+    parser.add_argument("--attention-heads", type=int, default=16)
+    parser.add_argument("--full-res-env-channels", type=int, default=24)
+    parser.add_argument("--drop-path-rate", type=float, default=0.1)
+    parser.add_argument("--use-physics-attention", action="store_true")
+    parser.add_argument("--use-advection", action="store_true")
     parser.add_argument("--tversky-weight", type=float, default=0.35)
     parser.add_argument("--tversky-alpha", type=float, default=0.35)
     parser.add_argument("--tversky-beta", type=float, default=0.65)
@@ -294,11 +299,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.feature_subset,
             backbone_name=args.backbone,
             pretrained=bool(args.pretrained and not args.synthetic_smoke),
+            attention_heads=int(args.attention_heads),
             rollout_steps=1,
-            use_physics_attention=True,
-            use_advection=True,
+            use_physics_attention=bool(args.use_physics_attention),
+            use_advection=bool(args.use_advection),
             use_reliability_gate=True,
-            drop_path_rate=0.05,
+            full_res_env_channels=int(args.full_res_env_channels),
+            drop_path_rate=float(args.drop_path_rate),
             bottleneck_dropout=0.05,
             control_mode=args.control_mode,
         )
@@ -347,6 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         model.train()
         loss_acc = torch.zeros((), device=device)
         n_b = 0
+        consecutive_nonfinite = 0
         for b_idx, batch in enumerate(train_loader):
             xb = batch[0].to(device, non_blocking=True)
             yb = batch[1].to(device, non_blocking=True)
@@ -390,9 +398,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                     tsdf_pred=out["tsdf"],
                     tsdf_target=tsdf_tgt,
                 )
+            if not torch.isfinite(loss):
+                optimizer.zero_grad(set_to_none=True)
+                consecutive_nonfinite += 1
+                print(
+                    f"[Track2 v2 Warn] Non-finite batch loss at ep={epoch} batch={b_idx} "
+                    f"({consecutive_nonfinite}/5); skipping step",
+                    flush=True,
+                )
+                if consecutive_nonfinite >= 5:
+                    raise FloatingPointError(f"Non-finite Track 2 v2 loss at epoch {epoch}")
+                continue
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+            if not torch.isfinite(grad_norm):
+                optimizer.zero_grad(set_to_none=True)
+                consecutive_nonfinite += 1
+                print(
+                    f"[Track2 v2 Warn] Non-finite grad_norm={grad_norm} at ep={epoch} batch={b_idx} "
+                    f"({consecutive_nonfinite}/5); skipping step",
+                    flush=True,
+                )
+                if consecutive_nonfinite >= 5:
+                    raise FloatingPointError(f"Non-finite Track 2 v2 grad_norm at epoch {epoch}")
+                continue
+            consecutive_nonfinite = 0
             prev_scale = scaler.get_scale() if use_scaler else 1.0
             scaler.step(optimizer)
             scaler.update()
@@ -401,7 +432,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ema.update(model)
             loss_acc = loss_acc + loss.detach()
             n_b += 1
+            if epoch == 1 and b_idx in (0, 50, 200):
+                print(
+                    f"[Track2 v2 val={val_year} {args.backbone}] ep=1 batch={b_idx}/{len(train_loader)} "
+                    f"loss={float(loss.detach()):.4f}",
+                    flush=True,
+                )
 
+        if n_b == 0 or not torch.isfinite(loss_acc):
+            raise FloatingPointError(f"Non-finite Track 2 v2 epoch loss at epoch {epoch}")
         mean_loss = float(loss_acc.item()) / max(1, n_b)
         do_eval = (epoch == args.epochs) or (epoch >= int(args.eval_start) and epoch % max(1, int(args.eval_every)) == 0)
         row: dict[str, Any] = {"epoch": epoch, "train_loss": mean_loss, "elapsed_sec": round(time.perf_counter() - t0, 2)}

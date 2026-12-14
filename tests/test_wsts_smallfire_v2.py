@@ -23,6 +23,7 @@ from wildfire_front.ml.wsts_smallfire_v2 import (
     observable_fire_size_weights,
     observable_size_bucket,
 )
+from wildfire_front.ml.wsts_utae_ar_physics import PhysicsGatedUTAEAR, spec_for_wsts_subset
 
 
 def test_observable_weights_have_zero_future_target_leakage() -> None:
@@ -130,3 +131,29 @@ def test_v2_2021_sealed_guard_and_synthetic_smoke(tmp_path: Path) -> None:
     assert rep["val_year"] == 2020
     assert rep["train_years"] == [2018, 2019]
     assert "observable_size_oof_calibration" in rep
+
+
+def test_zero_sincos_reliability_gate_finite_grads() -> None:
+    model = PhysicsGatedUTAEAR(
+        spec_for_wsts_subset(
+            "all",
+            backbone_name="resnet18",
+            pretrained=False,
+            use_reliability_gate=True,
+            use_physics_attention=True,
+            use_advection=True,
+        )
+    )
+    crit = SmallFireAwareLoss()
+    x = torch.randn(2, 5, 43, 64, 64)
+    x[:, :, [7, 40, 13, 41, 35, 42], :8, :8] = 0.0
+    y = (torch.rand(2, 1, 64, 64) > 0.99).float()
+    tsdf = torch.where(y > 0.5, -1.0, 1.0)
+    out = model(x, rollout_steps=1, return_aux=True)
+    assert isinstance(out, dict)
+    loss = crit(out["logits"], y, observations=x, tsdf_pred=out["tsdf"], tsdf_target=tsdf)
+    assert torch.isfinite(loss)
+    loss.backward()
+    for name, param in model.named_parameters():
+        if param.grad is not None:
+            assert torch.isfinite(param.grad).all(), f"Non-finite gradient on {name}"
