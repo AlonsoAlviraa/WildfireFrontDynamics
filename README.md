@@ -4,6 +4,20 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
+> **Technical Research Brief (15 Dec 2026):** [`wfd_breakthrough_2026_dec15_public.pdf`](https://github.com/AlonsoAlviraa/WildfireFrontDynamics/releases/download/v2026.12.15-research-brief/wfd_breakthrough_2026_dec15_public.pdf) · **Independent Open-Science PyTorch 2.x Project**
+
+## Research Highlights & Verified Benchmarks (Dec 2026)
+
+| Track | System / Method | Verified Empirical Receipt (`2026-12-15`) |
+|---|---|---|
+| **Track 2 · Daily Spread (`WildfireSpreadTS` 43ch)** | `PhysicsGatedUTAEAR` **`E1`** (`convnext_tiny` + `resnet18`, LTAE, ConvGRU rollout, BCE+TSDF) + `v2.2` Hann/Platt | **`12/12` official LOYO folds complete: `0.475542` mean Test AP** (`0.6048` on 2021; **beats `0.475` reference**; F1 `0.5041`, IoU `0.3400`, area ratio `1.0164`). Retrained causal controls confirm genuine environmental reliance (`-0.00389` constant / `-0.00742` shuffled). |
+| **Track 1 · Sub-Daily Anisotropic Physics-ML** | Vectorized pure-PyTorch **`Selling20`** (20-simplex Randers-Finsler Eikonal + $O(BHW)$ implicit adjoint) | **`33x` lower PDE L2 error** vs. 8-neighbor Eikonal at $\ge 16{:}1$ anisotropy (`gradcheck`-verified). Transfers `GOFER 2 km` (`0.1388–0.1415` VAL IoU across 3 seeds) to `200 m` Iberian **`PT-FireSprd v2.0`** (`155` fires / `1,584` intervals) + **`145` deduplicated `MedEU` clusters** (`Gate 2A PASS`). |
+| **Track 3 · Boundary Uncertainty & Decision Card** | Matched-mask **`FCER+DUDES`** ($1\times\text{ASD}$) + fail-closed `GO / HOLD / ABSTAIN` | **`0.8251` error AUROC**, **`0.0140` ECE**, **`0.0631` Brier** over `628,849` boundary pixels (event-disjoint OOF, breaking legacy `0.6990` floor). Operational Tobarra LWIR ROS `5.71 vs 7.0 m/min` (`Ops ROS != ML IoU`; dual scorecard `95.0/100`). |
+
+*Strictly sealed holdout splits (`GOFER 2021`, `PT-FireSprd 2024`, `RCDA`, `ABoVE`, `WSTS Fold-0 2021` during dev) remain untouched (`test_evaluated=False`).*
+
+---
+
 ## Qué es (30 segundos)
 
 **Apoyo a la decisión en incendios** con tres piezas:
@@ -22,8 +36,7 @@
 ## Empieza aquí (1 comando)
 
 ```powershell
-cd C:\Users\Mariano\Documents\ALONSOO\WildfireFrontDynamics
-$env:PYTHONPATH = "C:\Users\Mariano\Documents\ALONSOO\WildfireFrontDynamics"
+$env:PYTHONPATH = "."
 python scripts\show_all.py
 ```
 
@@ -82,7 +95,6 @@ python -m wildfire_front serve-decide --port 8765
 ## Instalación
 
 ```powershell
-cd C:\Users\Mariano\Documents\ALONSOO\WildfireFrontDynamics
 python -m pip install -e ".[dev]"
 python -m pip install shapely pyproj
 python scripts\install_dual_weights.py
