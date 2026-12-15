@@ -1,0 +1,30 @@
+cff-version: 1.2.0
+title: WildfireFrontDynamics
+message: >-
+  If you use this software, benchmark harness, or technical brief in your
+  research, please cite it using the metadata below.
+type: software
+authors:
+  - family-names: Alvira Ballano
+    given-names: Alonso
+repository-code: https://github.com/AlonsoAlviraa/WildfireFrontDynamics
+url: https://github.com/AlonsoAlviraa/WildfireFrontDynamics
+license: MIT
+keywords:
+  - wildfire
+  - physics-informed-ml
+  - randers-finsler
+  - eikonal
+  - uncertainty-quantification
+  - geospatial
+  - remote-sensing
+  - pytorch
+preferred-citation:
+  type: report
+  authors:
+    - family-names: Alvira Ballano
+      given-names: Alonso
+  title: WildfireFrontDynamics Technical Brief (15 Dec 2026)
+  year: 2026
+  month: 12
+  url: https://github.com/AlonsoAlviraa/WildfireFrontDynamics/releases/download/v2026.12.15-research-brief/wfd_breakthrough_2026_dec15_public.pdf

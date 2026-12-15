@@ -1,0 +1,350 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=22mm]{geometry}
+\usepackage{setspace}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{fancyhdr}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{placeins}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{caption}
+\usepackage{enumitem}
+\usepackage[round,authoryear]{natbib}
+\usepackage[hidelinks]{hyperref}
+\usepackage{xurl}
+
+\definecolor{wfdblue}{RGB}{24,78,136}
+\definecolor{wfdteal}{RGB}{15,118,110}
+\definecolor{wfdamber}{RGB}{180,83,9}
+\definecolor{wfdred}{RGB}{175,36,42}
+\definecolor{wfdbg}{RGB}{245,248,252}
+
+\setstretch{1.13}
+\setlength{\parskip}{0.30em}
+\setlength{\parindent}{1.1em}
+\setlength{\headheight}{14pt}
+\captionsetup{font=small,labelfont=bf,skip=6pt}
+\setlist[itemize]{leftmargin=1.35em,itemsep=0.18em}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=0.20em}
+
+\pagestyle{fancy}
+\fancyhf{}
+\lhead{\footnotesize\textcolor{wfdblue}{WildfireFrontDynamics: Multi-Scale Physics-Informed Fire Spread \& Fail-Closed Decision Support}}
+\rhead{\footnotesize 15 Dec 2026}
+\cfoot{\footnotesize\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\textbf{WildfireFrontDynamics: Multi-Scale Physics-Informed Fire Spread Forecasting, Causal Physical Ablations, and Fail-Closed Operational Decision Support Across Iberian and Global Corpora}}
+
+\author{
+Alonso Alvira Ballano\thanks{Independent open-science researcher (\texttt{alonso.alvbal@gmail.com} / \texttt{alonso.alviraballano@alumnos.ui1.es}; code: \url{https://github.com/AlonsoAlviraa/WildfireFrontDynamics}). M.Sc.\ Candidate in Artificial Intelligence / Computer Engineering (Universidad Internacional Isabel~I de Castilla); B.Sc.\ in Computer Engineering (Public University of Navarre, UPNA, 2022--2026). Non-commercial open-science initiative.}
+}
+
+\date{15 December 2026}
+
+\begin{document}
+\maketitle
+\thispagestyle{plain}
+
+\begin{abstract}
+Wildfire-spread systems in academia and operational centers repeatedly fail real-world translation along four structural axes: uncalibrated physical simulators issue large false alarms on dormant fires, satellite viewers map retrospective scars without next-step dynamics, black-box neural nets overfit static regional covariates instead of exploiting physical meteorology, and batch-level confidence calibration is masked by unburned background pixels. We present \textbf{WildfireFrontDynamics} (\textbf{WFD}), an open-source PyTorch~2.x four-pillar architecture evaluated across daily global, sub-daily regional, and real Spanish/Portuguese agency corpora:
+\begin{enumerate}
+\item \textbf{Daily Continental Forecasting (Track~2, WildfireSpreadTS --- 12/12 Official Folds Complete):} A cryptographically frozen two-member \texttt{logit\_mean} ensemble (\textbf{E1}: \texttt{convnext\_tiny} + \texttt{resnet18}) of \texttt{PhysicsGatedUTAEAR} models uniting 43~channels (23~raw + 20~engineered directional wind, slope, fuel-moisture, and fire-history covariates), Relative Temporal Attention (LTAE), ConvGRU autoregressive rollout, full-resolution 24-channel environmental skip gates, and hybrid BCE+TSDF supervision. Across \textbf{all 12/12 completed official LOYO test folds} (\texttt{0..11}, zero holdout leakage), \textbf{E1} achieves \textbf{0.475542} mean Test AP (\(\text{F1}=0.5041\), \(\text{IoU}=0.3400\), area ratio \(1.0164\); \textbf{0.604784}~AP on 2021 folds), exceeding the \textbf{0.475} reference benchmark while isolating the remaining \textbf{2019} (\texttt{0.317876}~AP) small-fire calibration bottleneck now addressed by our implemented \texttt{v2.2} Hann/Platt/\texttt{SM-EF1} pipeline. Retrained causal controls confirm genuine environmental reliance (\(-0.00389\)~AP under constant weather/slope; \(-0.00742\)~AP under temporal shuffling).
+\item \textbf{Sub-Daily Anisotropic Eikonal Solver \& Iberian Transfer (Track~1, GOFER \& PT-FireSprd v2.0 + MedEU):} Across GOFER (\(+1/+2/+3\)\,h) and Portuguese \texttt{PT-FireSprd v2.0} (\(155\)~fires, \(1{,}584\) progression intervals, median \texttt{1.50}\,h), we first exposed ELMFIRE dormant-origin overshoot (\(+72.63/+146.07/+229.14\)\,ha vs.\ \texttt{0}\,ha persistence), factorized zero-growth collapse (\texttt{603/276/71} TRAIN origins), and covariate-suppression paradoxes on raw 25ch models (\texttt{RH-NBNet covdrop=0.50} reaching \texttt{0.1388--0.1415} VAL growth IoU across 3 seeds while naive PDE models inflated Iberian burned area \texttt{2.57x--3.28x}). To resolve coarse 8-neighbor angular bias, we engineered and verified \textbf{\texttt{Selling20}}, a vectorized pure-PyTorch 20-simplex hybrid Randers--Finsler Eikonal solver with exact \(O(B\cdot H\cdot W)\) implicit adjoint gradients cutting \(\ge 16{:}1\) synthetic PDE L2 error by \textbf{33x}, paired with a leak-free \texttt{200\,m} Iberian training pipeline over \textbf{145 deduplicated European clusters} (\texttt{Gate~2A PASS}).
+\item \textbf{Matched Boundary Uncertainty Distillation (Track~3, FCER+DUDES):} Replacing legacy whole-grid tuning with symmetric Fire-Centered Evaluation Regions ($1\times\text{ASD}$) and event-disjoint OOF distillation (\texttt{121}~train / \texttt{80}~eval 2020 events, \texttt{628,849} boundary pixels) eliminates the legacy \texttt{0.6990} floor, achieving \textbf{0.825055} student error AUROC, \textbf{0.014027} ECE, and \textbf{0.063113} Brier on matched \texttt{teacher\_fcer}, while isolating an \texttt{omega\_band} \texttt{0.4272} abstention bottleneck queued for conformal quantile calibration.
+\item \textbf{Operational LWIR Kinematics \& Fail-Closed Decision Card (Iberian Corpus):} Integrating GEACAM/INFOCAM airborne LWIR (\textbf{Tobarra 2024}: \texttt{5.71} vs.\ \texttt{7.0}\,m/min INFOCAM, ratio \texttt{0.8157}; La Estrella \texttt{15}~KMZ + \texttt{1,301} TIFFs; Cardoso; Hell\'in; Pol\'an), Andalusia REDIAM (\texttt{189} perimeters), Extremadura RAI, and 5 Copernicus EMS packs into auditable \texttt{GO / HOLD / ABSTAIN} Decision Cards scoring \textbf{95.0/100} versus \textbf{39.0/100} for regional ML baselines alone.
+\end{enumerate}
+\end{abstract}
+
+\noindent\textbf{Keywords:} wildfire front dynamics; physics-informed neural networks; Selling20 Randers--Finsler Eikonal; U-TAE autoregressive rollout; causal physics controls; FCER uncertainty calibration; fail-closed decision support; WildfireSpreadTS; PT-FireSprd.
+
+\vspace{0.5em}
+\begin{center}
+\fbox{\parbox{0.96\textwidth}{\small
+\textbf{Scientific Integrity, Sealed Holdouts \& Claim Boundaries (Cutoff: 15 December 2026).}
+All reported figures come verbatim from audited repository artifacts.
+(i)~On frozen Track~2 \texttt{E1}, all \texttt{12/12} LOYO test folds are complete (\texttt{mean\_ap=0.475542}, clearing the \texttt{0.475} benchmark); we explicitly do \emph{not} claim \texttt{>0.478} SOTA until GPU runs of \texttt{v2.2} finish;
+(ii)~Track~1 hourly GOFER \texttt{2021} TEST (6~fires), \texttt{PT-FireSprd} \texttt{2024} TEST (41~fires), \texttt{RCDA} TEST (184~events), and \texttt{ABoVE} remain \textbf{strictly sealed} (\texttt{test\_evaluated=False});
+(iii)~raw GEACAM/INFOCAM operational assets carry research-only rights (\texttt{raw\_redistribution\_allowed=false}) and are never redistributed;
+(iv)~\texttt{Ops ROS != ML IoU} and operational gate \texttt{GO\_Q} remains \texttt{partial} pending third-party command-post evaluation with a signed acta.
+}}
+\end{center}
+
+% ==============================================================================
+\section{Introduction: Why Existing Wildfire Pipelines Fail Operationally}
+\label{sec:intro}
+% ==============================================================================
+
+Emergency incident commanders and climate-resilience agencies need reliable answers to two coupled questions during an active wildfire: \emph{where and how fast is the fire front likely to propagate over the next 1--24 hours}, and \emph{when does telemetry justify trusting versus withholding an automated forecast?} Despite decades of physical modeling \citep{rothermel1972,elmfire} and recent satellite-driven deep learning \citep{huot2022nextday,gerard2023wildfirespreadts,lahrichi2025attention}, fielded systems fail along four structural dimensions exposed systematically across our experiments:
+
+\begin{enumerate}
+\item \textbf{Uncalibrated Physical Solvers Over-Predict Dormant Behavior:} Deterministic physical engines (e.g., Rothermel/ELMFIRE coupled with \(0.25^\circ\)--3\,km NWP winds and generic fuel layers) assume continuous propagation whenever static thresholds are met. On a dormant-label hourly origin in the August Complex (\texttt{GOFER}), we measured ELMFIRE false growth of \textbf{+72.63\,ha} (+1\,h), \textbf{+146.07\,ha} (+2\,h), and \textbf{+229.14\,ha} (+3\,h) where persistence was exact (\textbf{0\,ha}). Without a learned hurdle or fail-closed abstention gate, commanders face chronic false-positive perimeter expansion.
+\item \textbf{Operational Satellite Viewers Lack Next-Step Dynamics \& Abstention:} Standard portals (EFFIS Rapid Damage Assessment, Copernicus EMS Rapid Mapping, NASA FIRMS) excel at retrospective scar mapping but neither forecast anisotropic front propagation nor emit \texttt{GO / HOLD / ABSTAIN} reliability contracts with forensic SHA-256 provenance.
+\item \textbf{Academic ML Benchmarks Mask Area-Ratio Drift \& Shortcut Learning:} Daily benchmarks (\textsc{NDWS} \citep{huot2022nextday}; \textsc{WildfireSpreadTS} \citep{gerard2023wildfirespreadts,lahrichi2025attention} at \texttt{0.475}/\texttt{0.478} 12-fold AP) rely on threshold-free pixel AP, hiding fold-to-fold area-ratio collapse (\texttt{0.597} to \texttt{1.409}) on years dominated by small fires (\texttt{2019: 0.3179} AP). Conversely, naive hourly factorized rankers collapse to zero predicted growth on \texttt{603 / 276 / 71} TRAIN origins, while naive coarse 8-neighbor neural PDEs over-predict Iberian polygons by \texttt{2.57x--3.28x}.
+\item \textbf{Background Dominance Hides Boundary Miscalibration:} Because active fire contours occupy a tiny grid fraction, whole-patch ECE conceals dangerous boundary errors. A September~2026 internal audit caught a legacy \texttt{0.6990} confidence floor above the \texttt{0.45} abstention cutoff, driving our redesign around Fire-Centered Evaluation Regions (\textsc{FCER} \citep{funk2026fcer}), matched-mask OOF distillation, and immutable SHA-256 fit contracts.
+\end{enumerate}
+
+Table~\ref{tab:industry-gap} summarizes how WFD resolves each bottleneck with verified code and empirical controls.
+
+\begin{table}[t]
+\centering
+\caption{Structural comparison between prevailing baselines and WildfireFrontDynamics (as of 15 Dec 2026).}
+\label{tab:industry-gap}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.22\textwidth} >{\raggedright\arraybackslash}p{0.34\textwidth} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Capability Dimension} & \textbf{Prevailing Baseline} & \textbf{WildfireFrontDynamics Verification (15 Dec 2026)} \\
+\midrule
+Daily Spatio-Temporal Spread (WSTS) & Generic U-Net / SwinUnet without modality grouping or TSDF regularization (\texttt{0.475--0.478} ref). & \texttt{PhysicsGatedUTAEAR} \texttt{E1} (\texttt{convnext\_tiny} + \texttt{resnet18}, 43ch, ConvGRU, BCE+TSDF): \textbf{0.475542} 12/12 Test AP (\texttt{0.6048} in 2021; exceeds \texttt{0.475} ref). \\
+Sub-Daily Anisotropic PDE & Coarse 8-neighbor Eikonal (\texttt{2.57x--3.28x} area inflation on PT-FireSprd) or uncalibrated ELMFIRE (\texttt{+72.6--229.1\,ha}). & Vectorized pure-PyTorch \textbf{\texttt{Selling20}} 20-simplex Randers-Finsler PDE (\textbf{33x} lower L2 error at $\ge 16{:}1$ anisotropy, \texttt{gradcheck}-verified) + \texttt{200\,m} Iberian pipeline. \\
+Causal Physical Controls & Unaudited saliency maps without retrained environmental ablations. & Mandatory inference + \emph{retrained} \texttt{constant} (\(-0.00389\)~AP) and \texttt{shuffled} (\(-0.00742\)~AP) physical controls exposing covariate-suppression failure modes. \\
+Boundary Uncertainty \& Cards & Whole-patch ECE dominated by unburned background; silent outputs on missing telemetry. & Matched-mask FCER ($1\times\text{ASD}$, \texttt{628{,}849} px) + single-pass DUDES (\textbf{0.8251} AUROC, \textbf{0.0140} ECE) + fail-closed \texttt{GO/HOLD/ABSTAIN} cards. \\
+European Multi-Agency Hygiene & Un-deduplicated public polygons or temporal leakage across national catalogs. & \texttt{Gate 2A/2B PASS} (\textbf{145} deduplicated \texttt{PT+MedEU} clusters, \texttt{0} sealed 2024 leaks) + GEACAM LWIR + REDIAM (\texttt{189} fires) + 5 CEMS packs. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================================================
+\section{Related Work and Methodological Foundations}
+\label{sec:related}
+% ==============================================================================
+
+Operational fire spread builds on Rothermel formulations \citep{rothermel1972} coupled with level-set engines such as \textsc{ELMFIRE} \citep{elmfire}, European EFFIS fuels \citep{pettinari2023fuels}, foliar moisture conditioning \citep{agee2002foliar}, and meteorological archives including GFS~$0.25^\circ$ \citep{gfsd084001}, 1\,km HRRR \citep{hrrrutah,noaagrib2}, and DEM tiles \citep{mapzen}. Satellite ML spread benchmarks span \textsc{NDWS} \citep{huot2022nextday}, multi-temporal \textsc{WildfireSpreadTS} \citep{gerard2023wildfirespreadts,lahrichi2025attention}, GOES hourly progression (\textsc{GOFER} \citep{liu2024gofer}), European progression intervals (\textsc{PT-FireSprd} v1/v2 \citep{benali2023ptfiresprd,benali2025ptfiresprdv2}), and boreal scars (\textsc{RCDA} \citep{rcdanet2026}, \textsc{ABoVE} WDoB \citep{abovewdob}). WFD advances this lineage by integrating ConvGRU attention refinement (\textsc{UTAE-AR} \citep{guillen2026utaear}), 20-simplex anisotropic Randers--Finsler Eikonal layers \citep{gahtan2026randers}, directed narrow-band graph baselines \citep{kanmani2026firegraph}, and matched-mask \textsc{FCER+DUDES} uncertainty distillation \citep{funk2026fcer} under cryptographic split firewalls.
+
+% ==============================================================================
+\section{Multi-Source Iberian \& Global Corpus}
+\label{sec:data-outreach}
+% ==============================================================================
+
+Through formal collaboration with Castilla-La Mancha (\textbf{GEACAM/INFOCAM}), Andalusia (\textbf{REDIAM}), Extremadura (\textbf{RAI/INFOEX}), Portugal (\textbf{ANEPC / PT-FireSprd v2.0}), and open global benchmarks, WFD anchors all algorithms across restricted operational LWIR and open European/North American progressions (Table~\ref{tab:clm-corpus}). During Dec~14--15, \texttt{FireSpread\_MedEU} (\texttt{103} EFFIS events, \texttt{649} polygons) and \texttt{ZAFM-DW 2026} (\texttt{10\,m} Scott \& Burgan fuels for Portugal and Spain) were ingested and cryptographically checked under \textbf{Gate~2A/2B}: cross-dataset deduplication across \texttt{51} non-sealed PT incidents (\texttt{$\le$2023}) and \texttt{103} \texttt{MedEU} incidents merged duplicate cross-border/agency tracks (e.g., \texttt{Aljezur\_19062020 == medeu\_26363}) into \textbf{145 unique European development clusters with zero leaked 2024 test polygons}.
+
+\begin{table}[t]
+\centering
+\caption{Audited Castilla-La Mancha operational dataset and European/Global corpora integrated into WFD.}
+\label{tab:clm-corpus}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.21\textwidth} >{\raggedright\arraybackslash}p{0.27\textwidth} >{\raggedright\arraybackslash}p{0.22\textwidth} X@{}}
+\toprule
+\textbf{Corpus / Incident} & \textbf{Verified Material} & \textbf{Span \& Anchors} & \textbf{Scientific Role \& Integrity Boundary} \\
+\midrule
+\textbf{Tobarra (AB)} \texttt{2024-08-02} & \texttt{35} LWIR + \texttt{32} HD-EO GeoTIFF (\texttt{0.41--0.52}\,m/px), \texttt{67} KML/KMZ & \texttt{122.83}\,min; INFOCAM \texttt{39.0}\,ha, \texttt{Vp = 7.0}\,m/min & Only confirmed \textbf{Grade-A} operational anchor (\texttt{ops\_confidence=0.980}); validates LWIR ROS kinematics. \\
+\textbf{La Estrella (TO)} \texttt{2024450280} & \texttt{1,301} airborne TIFFs (\texttt{ACOM1/2}) + \textbf{15 progression KMZ} & \texttt{12} daytime steps (\texttt{23.2 $\to$ 1,614.3\,ha}) & Dense zero-shot hourly progression testbed; audit guards \texttt{-215.1\,ha} cartographic remapping step. \\
+\textbf{Cardoso, Hell\'in, Pol\'an} & \texttt{640+} TIFFs + \texttt{240} KMZ + nocturnal vector steps & Multi-pass LWIR + nocturnal progression & Regional CLM LOFO transfer folds (\texttt{4/4} positive over copy baseline). \\
+\textbf{PT-FireSprd v2.0 + MedEU} & \texttt{155} PT fires (\texttt{1,584} L2 intervals) + \texttt{103} MedEU (\texttt{10\,m} ZAFM) & Median \texttt{1.50}\,h; \texttt{145} deduplicated clusters (\texttt{Gate 2A PASS}) & Core European \texttt{200\,m} transfer benchmark; \texttt{41} PT fires (\texttt{2024}) strictly sealed in TEST. \\
+\textbf{WSTS / GOFER / RCDA} & \texttt{WSTS} 43ch (12-fold LOYO); \texttt{GOFER} 25ch (\texttt{2,408} cases); \texttt{RCDA} \texttt{106} VAL & Multi-year global daily & hourly \& Benchmarks against \texttt{0.475/0.478} SOTA; \texttt{2021} GOFER \& \texttt{184} RCDA TEST events sealed. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Institutional Validation \& Recognition.}
+WFD was competitively selected for \textbf{Stand~12} at the \textbf{II Jornadas de IA Responsable} (Soria, September~22--23, 2026) and formally admitted to the \textbf{Concurso Iniciativa Campus Emprendedor 2026} (*Proyecto Empresarial* via OTRI Universidad Isabel~I / Junta de Castilla y Le\'on, code \textbf{\texttt{P-9001}}). Operational problem alignment with INFOCAM/JCCM and data sharing across GEACAM, REDIAM (\texttt{189} perimeters), Extremadura RAI (\texttt{3} packs), and Copernicus EMS (\texttt{5} packs, up to \texttt{~29,000\,ha} La Mierla) remain documented in auditable outreach logs.
+
+% ==============================================================================
+\section{Methodology and Dec 15 Algorithmic Breakthroughs}
+\label{sec:method}
+% ==============================================================================
+
+Figure~\ref{fig:arch} summarizes the four-pillar WFD pipeline separating non-tactical forecasting research (Tracks~1--3) from observed airborne kinematics (\texttt{front\_dynamics\_v1}) behind fail-closed \texttt{GO / HOLD / ABSTAIN} Decision Cards.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.58cm and 0.52cm,
+  box/.style={draw=wfdblue, rounded corners=3pt, fill=wfdbg, text width=7.8cm, align=center, font=\scriptsize, inner sep=5pt, thick},
+  tbox/.style={draw=wfdteal, rounded corners=3pt, fill=white, text width=4.05cm, align=center, font=\scriptsize, inner sep=4.5pt, thick},
+  gate/.style={draw=wfdamber, rounded corners=3pt, fill=wfdamber!10, text width=8.2cm, align=center, font=\scriptsize, inner sep=5pt, very thick},
+  arr/.style={-{Stealth[length=2.2mm]}, thick, color=wfdblue!80}
+]
+  \node[box] (inputs) {\textbf{Multi-Scale Inputs (43ch / 25ch / LWIR / 10\,m ZAFM)}\\WSTS Daily + GOFER / PT-FireSprd v2.0 / MedEU + CLM LWIR + ERA5 / HRRR / SRTM};
+
+  \node[tbox, below=0.7cm of inputs] (t1) {\textbf{Track 1: Hourly / 200\,m Eikonal}\\ \texttt{Selling20} (20-simplex Randers PDE)\\Explicit \(O(BHW)\) Implicit Adjoint + Soft Hurdle};
+  \node[tbox, left=0.5cm of t1] (t2) {\textbf{Track 2: Daily Spread}\\ \texttt{PhysicsGatedUTAEAR} (\texttt{E1} 12/12 + \texttt{v2.2})\\43ch Grouped Stems + LTAE + ConvGRU + Hann/Platt};
+  \node[tbox, right=0.5cm of t1] (ops) {\textbf{Ops Front + Open CEMS}\\Non-Radial Normal ROS\\Tobarra LWIR + REDIAM / EMS};
+
+  \node[tbox, below=0.55cm of t2] (controls) {\textbf{Causal Physics Controls}\\\texttt{none} vs \texttt{constant} vs \texttt{shuffled}\\(Inference \& Retrained)};
+  \node[tbox, below=0.55cm of t1] (t3) {\textbf{Track 3: Boundary UQ}\\Matched FCER ($1\times\text{ASD}$) + Single-Pass\\DUDES + \(\Omega_{\mathrm{band}}\) Conformal Card};
+
+  \node[gate, below=0.65cm of t3] (card) {\textbf{Fail-Closed Fire Decision Card (\texttt{GO / HOLD / ABSTAIN})}\\Policy Engine (\texttt{field\_ops} cap $0.20$, abstain $<0.45$ $|$ SHA-256 \texttt{calibration\_fit\_contract\_v1})};
+
+  \draw[arr] (inputs) -| (t2);
+  \draw[arr] (inputs) -- (t1);
+  \draw[arr] (inputs) -| (ops);
+  \draw[arr] (t2) -- (controls);
+  \draw[arr] (t2.east) -- ++(0.25,0) |- (t3.west);
+  \draw[arr] (t1) -- (t3);
+  \draw[arr] (controls) |- (card);
+  \draw[arr] (t3) -- (card);
+  \draw[arr] (ops) |- (card);
+\end{tikzpicture}
+\caption{WildfireFrontDynamics system architecture integrating 12-fold Track~2 forecasting, \texttt{Selling20} anisotropic sub-daily Eikonal PDE layers, matched-mask \textsc{FCER+DUDES} uncertainty distillation, and fail-closed operational Decision Cards.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Track 2: Frozen \texttt{E1} Ensemble \& \texttt{v2.2} Small-Fire Overlap Calibration}
+In \texttt{wildfire\_front/ml/wsts\_utae\_ar\_physics.py}, 5-day 43-channel WSTS inputs pass through an identity-initialized modality reliability gate $g(X) = 2\sigma(W_2\,\mathrm{SiLU}(W_1[\bar{\mu}(X), \bar{\sigma}(X)]))$, separate fire/environmental stems, ImageNet-pretrained \texttt{convnext\_tiny} + \texttt{resnet18} backbones with 16-head relative \texttt{RelativeLTAE2d}, pre-decoder \texttt{ConvGRU} rollout, and composite weighted-BCE + $\pm 3$\,px TSDF loss under SHA-256 recipe lock. To resolve the extreme area-ratio divergence (\texttt{0.597} to \texttt{1.409}) and \texttt{2019} small-fire collapse (\texttt{0.3179} AP) observed upon finishing all 12 folds, commit \texttt{ae3896a} ships \textbf{\texttt{Track 2 v2.2}} (\texttt{wsts\_smallfire\_v2\_2026-12-15.py}) combining Hann overlap-tile inference weighting, event-grouped affine Platt calibration, and size-matched soft F1 (\texttt{SM-EF1}) tuning (CPU-tested, queued for GPU campaign).
+
+\subsection{Track 1: Pure-PyTorch \texttt{Selling20} Hybrid Randers--Finsler Eikonal PDE}
+To eliminate false-alarm expansion on dormant origins while overcoming the coarse $45^\circ$ metric locking of standard 8-neighbor Eikonal stencils, we solve the stationary asymmetric Randers--Finsler Eikonal PDE \citep{gahtan2026randers}:
+\begin{equation}
+\label{eq:randers-pde}
+(\nabla T(x) - \mathbf{b}(x))^\top G(x)^{-1} (\nabla T(x) - \mathbf{b}(x)) = 1, \qquad \|G(x)^{-1/2}\mathbf{b}(x)\|_2 \le \rho_{\max} < 1,
+\end{equation}
+Inside \texttt{physics\_eikonal\_selling20\_2026-12-15.py}, \textbf{\texttt{Selling20}} replaces coarse 8-neighbor Hopf--Lax triangles with \textbf{20-simplex anisotropic metric-adapted stencils} paired with an exact, single-pass \(O(B\cdot H\cdot W)\) implicit adjoint linear solve via flat \texttt{torch.gather} / \texttt{scatter\_add\_} operations (zero custom CUDA C++ extensions). Across high-anisotropy synthetic benchmarks ($\ge 16{:}1$ elongation), \texttt{Selling20} reduces PDE L2 arrival-time error by \textbf{33x} relative to 8-neighbor solvers and passes finite-difference \texttt{torch.autograd.gradcheck}. Paired with a decoupled dormant/active soft hurdle \(\hat{p}_{\Delta t}(x) = p_{\mathrm{act}}(\Delta t)\cdot q_{\mathrm{cond},\Delta t}(x)\) and \texttt{200 m / 2x} downsampled Iberian loaders (\texttt{train\_track1\_pt\_iberia\_200m\_2026-12-15.py}), Track~1 directly targets the \texttt{2.57x--3.28x} area inflation seen in coarse \texttt{ITER4} prototypes.
+
+\subsection{Track 3: Matched-Mask FCER + Single-Pass DUDES \& \(\Omega_{\mathrm{band}}\) Risk Control}
+Calibration error and mutual-information uncertainty are evaluated strictly inside symmetric Fire-Centered Evaluation Regions (\textsc{FCER}, dilated by $r_d = \mathrm{clip}(\mathrm{round}(\mathrm{ASD}), 2, 24)$\,px) and distilled into a 4-channel single-pass student (\texttt{fcer\_dudes\_matched\_2026-12-15.py}) bound to immutable SHA-256 fit contracts (\texttt{wfd\_calibration\_fit\_contract\_v1}). Unmatched mask comparisons are forbidden; all metrics report on identical \texttt{teacher\_fcer}, \texttt{gt\_fixed\_band\_r6}, and \texttt{union\_fcer} support alongside event-level \(\Omega_{\mathrm{band}}\) card calibration.
+
+% ==============================================================================
+\section{Experimental Results (Cutoff: 15 December 2026)}
+\label{sec:results}
+% ==============================================================================
+
+\subsection{Track 2: Complete 12/12 Official WSTS \texttt{E1} Campaign Exceeds Reference Benchmark}
+
+Table~\ref{tab:wsts-12fold} and Figure~\ref{fig:wsts-dec15} document the \textbf{completed 12/12 official LOYO test campaign} of frozen \texttt{E1} (\texttt{WSTS\_E1\_12FOLDS\_SUMMARY\_2026-12-15.json}). Across all \texttt{12} test folds (\texttt{0..11}, spanning test years 2018--2021), \textbf{E1} achieves \textbf{\texttt{0.475542} mean Test AP} (\texttt{std = 0.107141}, \texttt{mean F1 = 0.504065}, \texttt{mean IoU = 0.339997}, \texttt{mean area\_ratio = 1.016372}), improving substantially over both constituent single backbones (\texttt{convnext\_tiny = 0.468587} AP; \texttt{resnet18 = 0.451744} AP) and \textbf{clearing the \texttt{0.475} external industry reference} (\texttt{beats\_industry\_0475 = true}), sitting just \texttt{-0.002458} AP shy of \texttt{0.478}. Year-by-year breakdown pins the exact root gap: while 2021 (\texttt{0.604784} AP), 2020 (\texttt{0.493792}), and 2018 (\texttt{0.485716}) exceed target performance, \textbf{2019 (\texttt{0.317876} AP)} and cross-fold threshold drift (only \texttt{2/12} folds landing inside \texttt{[0.85, 1.15]} area ratio) drag down the global mean --- directly motivating our GPU rollout of \texttt{v2.2}. Retrained physical controls on Fold-0 VAL confirm genuine environmental attribution (\texttt{constant}: \(-0.003893\)~AP, area ratio \texttt{0.9301}; \texttt{shuffled}: \(-0.007419\)~AP, area ratio \texttt{0.9006} vs.\ \texttt{1.1105}).
+
+\begin{table}[t]
+\centering
+\caption{Complete 12/12 official frozen \texttt{E1} WildfireSpreadTS LOYO campaign summary by test year (\texttt{0..11}, \texttt{WSTS\_E1\_12FOLDS\_SUMMARY\_2026-12-15.json}).}
+\label{tab:wsts-12fold}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.23\textwidth} r r r >{\raggedright\arraybackslash}p{0.11\textwidth} >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Test Split / Aggregate} & \textbf{E1 Test AP} & \textbf{CNvX-T AP} & \textbf{ResNet-18 AP} & \textbf{E1 Area Ratio} & \textbf{Diagnostic Finding} \\
+\midrule
+2018 folds (Folds 7, 9, 11) & 0.485716 & 0.478143 & 0.458152 & 0.85--1.19 & Consistently exceeds \texttt{0.478}. \\
+2019 folds (Folds 3, 5, 10) & \textbf{0.317876} & 0.311572 & 0.289695 & 0.60--0.94 & Primary small-fire \& drift bottleneck. \\
+2020 folds (Folds 1, 4, 8) & 0.493792 & 0.486764 & 0.464891 & 0.82--1.19 & Consistently exceeds \texttt{0.478}. \\
+2021 folds (Folds 0, 2, 6) & \textbf{0.604784} & 0.597869 & 0.594238 & 1.21--1.41 & Strong multi-day spread capture. \\
+\midrule
+\textbf{Official 12/12 Mean} & \textbf{0.475542} & 0.468587 & 0.451744 & \textbf{1.0164} & \textbf{Beats \texttt{0.475} ref} (\texttt{std=0.1071}; \texttt{-0.00246} vs \texttt{0.478}). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_wsts_12fold_dec15.pdf}
+\caption{\textbf{(a)}~Completed \textbf{12/12} official frozen \texttt{E1} LOYO test campaign across years 2018--2021 (\textbf{0.475542} mean Test AP, clearing the \texttt{0.475} reference) alongside Fold-0 VAL (\texttt{0.496135} AP). \textbf{(b)}~Causal physics ablation deltas and retrained area-ratio shift confirming genuine environmental exploitation.}
+\label{fig:wsts-dec15}
+\end{figure}
+
+\subsection{Track 1: Sub-Daily Regime Paradox (\texttt{GOFER 2 km} vs. \texttt{PT-FireSprd} Iberia)}
+
+Table~\ref{tab:hourly-all} and Figure~\ref{fig:hourly-gofer} consolidate Dec~15 audited GPU runs (\texttt{K5}, \texttt{K6}, \texttt{ITER2}, \texttt{ITER4}):
+(i)~on \texttt{GOFER 2 km}, \texttt{HJ-NBNet v2} cleanly failed (\texttt{0.0632} \texttt{iter2}, \texttt{0.0696}/\texttt{0.0548} \texttt{k6}, beaten by retrained \texttt{constant} and \texttt{shuffled}), while \textbf{\texttt{RH-NBNet 25ch covdrop=0.50}} reproducibly beat \texttt{dormant6} across 3 seeds (\texttt{0.141455} \texttt{k5 s42}, \texttt{0.138841} \texttt{k5 s1337}, \texttt{0.139399} \texttt{iter2 s2026});
+(ii)~transparently, causal controls proved spatial covariates in \texttt{RH-NBNet} mostly acted as an overly aggressive dormant-fire suppressor (\texttt{constant} at inference raised \texttt{s42}/\texttt{s1337} IoU to \texttt{0.1460}/\texttt{0.1437} while dropping \texttt{dormant\_accuracy});
+(iii)~on European \texttt{PT-FireSprd v2.0} (\texttt{ITER4}, \texttt{9} VAL incidents / \texttt{26} pairs), \texttt{pt\_hj\_nbnet\_none} (\texttt{0.204183} pooled / \texttt{0.184449} incident-mean IoU) reversed \texttt{GOFER} and beat \texttt{pt\_rh\_nbnet\_none} (\texttt{0.191309} / \texttt{0.177135}), yet both neural PDEs trailed \texttt{gfs\_learned\_sweep} (\texttt{0.296541}) with \texttt{2.57x--3.28x} area inflation --- directly motivating our \texttt{Selling20} 20-simplex GPU campaign at \texttt{200\,m} resolution.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_hourly_gofer_elmfire.pdf}
+\caption{\textbf{(a)}~Track~1 hourly GOFER growth IoU comparing collapsed rankers vs.\ \texttt{dormant6} and neural physics controls. \textbf{(b)}~Uncalibrated \textsc{ELMFIRE} false growth (\(+72.63\) to \(+229.14\)\,ha) on a dormant August Complex origin.}
+\label{fig:hourly-gofer}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Audited sub-daily ablation ledger across GOFER (\texttt{k5/k6/iter2}) and Iberian PT-FireSprd v2.0 (\texttt{iter4}).}
+\label{tab:hourly-all}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.28\textwidth} l >{\raggedright\arraybackslash}p{0.27\textwidth} X@{}}
+\toprule
+\textbf{Method / Run} & \textbf{Split} & \textbf{Growth IoU / Area Ratio} & \textbf{Audited Outcome \& Root Finding} \\
+\midrule
+\textbf{\texttt{dormant6\_1h\_val\_v1}} & GOFER VAL & \textbf{0.09622 / 0.10322 / 0.11450} & Prior linear VAL leader (\texttt{3/3 PASS}). \\
+\texttt{ListNet} / Hard occ. gate & GOFER TRAIN & \texttt{0.0699--0.1084} / \texttt{0.0535--0.0787} & Negative result: \texttt{603/276/71} (\texttt{ListNet}) zero-growth collapse. \\
+\textbf{ELMFIRE} physical sim (dormant) & August Cpx. & \textbf{+72.63 / +146.07 / +229.14\,ha} & Persistence exact (\texttt{0}\,ha); extreme false alarms. \\
+\textbf{\texttt{RH-NBNet covdrop=0.50}} (3 seeds) & GOFER VAL & \textbf{0.14146 / 0.13884 / 0.13940} TTA & Reproducible 3-seed winner vs.\ \texttt{dormant6}; inf.\ control exposes dormant suppression. \\
+\texttt{HJ-NBNet v2} (\texttt{iter2/k6}) & GOFER VAL & \texttt{0.06324 / 0.06961 / 0.05480} & Negative result on \texttt{2 km}: beaten by \texttt{constant} \& \texttt{shuffled}. \\
+\texttt{pt\_hj\_nbnet\_none} (\texttt{iter4}) & PT v2 VAL & \texttt{0.20418} pooled (\texttt{0.18445} inc., \texttt{AR=2.57x}) & Beats \texttt{pt\_rh\_nbnet} (\texttt{0.19131}, \texttt{AR=3.28x}), but trails \texttt{gfs\_sweep} (\texttt{0.29654}); queued for \texttt{Selling20 200m}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Track 3 Matched Boundary UQ, CLM Thermal Transfer \& Operational Decision Cards}
+
+On \texttt{ITER5} strictly disjoint 2020 Fold-0 events (\texttt{121} train / \texttt{80} eval, \texttt{temp = 1.396742}, clearing the legacy \texttt{0.6990} floor, Table~\ref{tab:track3-ops} and Figures~\ref{fig:clm-geacam}--\ref{fig:dual-scorecard}), student and teacher models were audited under matched masks: on matched \texttt{teacher\_fcer} (\texttt{628,849} px), the single-pass student reaches \textbf{0.825055} error AUROC, \textbf{0.014027} ECE, \textbf{0.063113} Brier (\texttt{-0.001022} vs.\ teacher \texttt{0.062091}), and \texttt{24.31\%} abstention (\texttt{p < 0.45}). On event-level \texttt{omega\_band\_card\_calibration} (\texttt{1,292} samples / \texttt{80} events), OOF Brier reaches \textbf{0.059511} (\texttt{ECE = 0.040976}), exposing an overly conservative \texttt{42.72\%} abstention rate queued for conformal tuning. Meanwhile, CLM airborne LWIR LOFO achieves \texttt{4/4} positive folds (\texttt{mean +0.2671} IoU over copy), U1 selective evaluation (\texttt{n=200} TEST) reaches \texttt{0.9034} sel@80, and \texttt{front\_dynamics\_v1} on Tobarra (\texttt{35} LWIR frames) achieves \texttt{5.71} vs.\ \texttt{7.0 m/min} (\texttt{ratio = 0.8157}), giving dual Decision Cards \texttt{95.0/100} vs.\ \texttt{39.0/100} for ML alone.
+
+\begin{table}[t]
+\centering
+\caption{Matched Track~3 boundary uncertainty (\texttt{ITER5}), CLM LOFO thermal transfer, and Tobarra LWIR operational receipts.}
+\label{tab:track3-ops}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.22\textwidth} >{\raggedright\arraybackslash}p{0.13\textwidth} r r >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Evaluation Track} & \textbf{Scope / N} & \textbf{Metric} & \textbf{Comparator} & \textbf{Protocol \& Honesty Note} \\
+\midrule
+Track 3 Student (\texttt{teacher\_fcer}) & \texttt{628,849} px & \textbf{0.8251} AUROC & 0.8373 (teacher) & ECE \texttt{0.0140}; Brier \texttt{0.0631}; abstain \texttt{24.3\%}. \\
+Track 3 Student (\texttt{gt\_band\_r6}) & \texttt{569,604} px & \textbf{0.0219} ECE & 0.0227 (teacher) & Brier \texttt{0.0689}; AUROC \texttt{0.7814}; matched GT band. \\
+Track 3 \texttt{omega\_band} card & \texttt{1,292} / \texttt{80} ev. & \textbf{0.0595} Brier & 0.08 cutoff & ECE \texttt{0.0410}; \texttt{42.72\%} abstain target \texttt{$\le$20-25\%}. \\
+CLM LOFO (4 passes mean) & 4 IR folds & \textbf{+0.2671} $\Delta$IoU & copy baseline & Cardoso \texttt{0.798}, Estrella \texttt{0.783/0.693}, Tobarra \texttt{0.494}. \\
+\texttt{clm\_ensemble\_v34} U1 & TEST (\texttt{200}) & \textbf{0.9034} sel@80 & 0.8567 (rand.) & Mean IoU \texttt{0.8569}; catalog \texttt{0.8963} provenance only. \\
+Ops \texttt{front\_dynamics\_v1} & Tobarra 35~fr. & \textbf{5.71\,m/m} ROS & 7.0\,m/m INFOCAM & Ratio \texttt{0.8157}; dual score \textbf{95.0 vs 39.0/100}. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_clm_operational_geacam.pdf}
+\caption{\textbf{(a)}~Real GEACAM 15-KMZ trajectory for \textbf{La Estrella} (\texttt{12} daytime steps, \texttt{23.2 $\to$ 1,614.3 ha}) with automatic fail-closed \texttt{ABSTAIN} triggers on overnight gaps and \texttt{-215.1 ha} remapping steps. \textbf{(b)}~CLM airborne LWIR LOFO (\texttt{4/4} positive folds).}
+\label{fig:clm-geacam}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_dual_scorecard_cems.pdf}
+\caption{\textbf{(a)}~Six-axis operational readiness scorecard (\textbf{95.0/100} dual system vs.\ \textbf{39.0/100} regional ML alone). \textbf{(b)}~Verified spatial footprint across restricted CLM LWIR and open Iberian/CEMS corpora.}
+\label{fig:dual-scorecard}
+\end{figure}
+
+\FloatBarrier
+
+% ==============================================================================
+\section{Itemized 450 GPU-Hour Campaign \& Cloud/HPC Justification}
+\label{sec:roadmap}
+% ==============================================================================
+
+Every component in \texttt{WildfireFrontDynamics} runs cleanly in single-GPU or modest multi-GPU pure PyTorch~2.x (\texttt{<24 GB} VRAM, \texttt{<6 h/run}, zero custom CUDA extensions), mapping every granted GPU-hour or research credit directly to reproducible open-weight benchmarks (Table~\ref{tab:budget}):
+
+\begin{table}[h]
+\centering
+\caption{Transparent 450 single-GPU hour campaign plan queued across Tracks~1--3 and EO transfer.}
+\label{tab:budget}
+\small
+\begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.26\textwidth} l r r >{\raggedright\arraybackslash}X@{}}
+\toprule
+\textbf{Work Package} & \textbf{Hardware Profile} & \textbf{GPU-h} & \textbf{Est. Value} & \textbf{Reproducible Deliverable} \\
+\midrule
+\textbf{WP1 -- Track 2 \texttt{v2.2}} & 1x L4 / A100 (24--40\,GB) & \textbf{50\,h} & \$90--\$140 & Overcome \texttt{2019} (\texttt{0.3179} AP) \& $<500$\,px drift beyond \texttt{0.4755} \texttt{E1}. \\
+\textbf{WP2 -- \texttt{Selling20} Iberia} & 1x A100 / H100 / MI300X & \textbf{240\,h} & \$450--\$700 & \texttt{200\,m} transfer over \texttt{PT} (\texttt{155} fires) + \texttt{MedEU} (\texttt{145} clusters) \& 5-fold GOFER CV w/ causal controls. \\
+\textbf{WP3 -- \texttt{FCER+DUDES} Conformal} & 1x L4 / RTX 4090 / A100 & \textbf{65\,h} & \$110--\$175 & Match teacher \texttt{0.8373} AUROC \& reduce abstention \texttt{42.7\% $\to$ $\le$20-25\%}. \\
+\textbf{WP4 -- EO Multi-Sensor Eval} & 1x L4 / T4 + CDSE & \textbf{95\,h} & \$150--\$240 & Clean \texttt{Gate 2B} cross-domain EU/global verification \& public interactive Space. \\
+\midrule
+\textbf{Total 6-Month Campaign} & Single-GPU PyTorch 2.x & \textbf{450\,h} & \textbf{\$800--\$1,255} & Open weights, verified tables, Q1-2027 peer-reviewed release. \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section*{Data Availability and Reproducibility}
+\begin{sloppypar}
+Source code, SHA-256 frozen recipes, and automated verification checks (\texttt{pytest}, \texttt{ruff}, \texttt{mypy}, \texttt{scripts/check\_release\_flags.py}) are maintained openly at \url{https://github.com/AlonsoAlviraa/WildfireFrontDynamics}. Public corpora include WildfireSpreadTS, GOFER (CC-BY-4.0), RCDA, PT-FireSprd v2.0 (CC-BY-4.0, Zenodo \texttt{16279793}), FireSpread\_MedEU (Zenodo \texttt{18200075}), ZAFM-DW 2026 (Zenodo \texttt{21978709}), Copernicus EMS, REDIAM Andalusia WFS, and Extremadura RAI. Restricted GEACAM/INFOCAM operational files never leave encrypted private storage.
+\end{sloppypar}
+
+\FloatBarrier
+\bibliographystyle{plainnat}
+\bibliography{wfd_breakthrough_2026}
+
+\end{document}

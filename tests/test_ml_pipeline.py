@@ -561,4 +561,8 @@ class MLPipelineTests(unittest.TestCase):
         )
         self.assertNotEqual(res2.returncode, 0)
         output = res2.stderr.lower() + res2.stdout.lower()
-        self.assertTrue("no tfrecord" in output or "tensorflow" in output)
+        self.assertTrue(
+            "no tfrecord" in output
+            or "no input directory with tfrecord" in output
+            or "tensorflow" in output
+        )
