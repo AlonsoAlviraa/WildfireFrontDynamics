@@ -8,6 +8,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+pytest.importorskip("torch")
+pytest.importorskip("timm")
+pytest.importorskip("scipy")
+
 from scripts.train_track1_pt_iberia import (
     PT_SEALED_TEST_YEAR,
     PTIrregularDataset,

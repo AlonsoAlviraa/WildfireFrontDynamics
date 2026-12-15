@@ -12,6 +12,9 @@ import rasterio
 from rasterio.transform import from_origin
 from shapely.geometry import Point, box, mapping
 
+pytest.importorskip("networkx")
+pytest.importorskip("sklearn")
+
 from scripts.gate2_deduplicate_pt_medeu import _load_records, deduplicate_and_split
 from scripts.gate2_mask_preignition_fuels import run_gate2a_audit
 

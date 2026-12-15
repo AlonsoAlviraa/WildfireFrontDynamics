@@ -10,10 +10,11 @@ import re
 import sys
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
 import rasterio
+
+h5py = pytest.importorskip("h5py")
 from rasterio.transform import from_origin
 
 ROOT = Path(__file__).resolve().parents[1]

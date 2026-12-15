@@ -45,7 +45,7 @@ Issues = "https://github.com/AlonsoAlviraa/WildfireFrontDynamics/issues"
 Documentation = "https://github.com/AlonsoAlviraa/WildfireFrontDynamics/tree/main/docs"
 
 [project.optional-dependencies]
-ml = ["torch>=2.0", "scikit-learn>=1.3"]
+ml = ["torch>=2.0", "scikit-learn>=1.3", "scipy>=1.11", "timm>=0.9", "h5py>=3.10", "networkx>=3.0"]
 cloud = ["tensorflow>=2.15"]
 dev = ["pytest>=7.0", "hypothesis>=6.0", "ruff>=0.4", "mypy>=1.10"]
 viz = ["matplotlib>=3.7", "Pillow>=10.0"]

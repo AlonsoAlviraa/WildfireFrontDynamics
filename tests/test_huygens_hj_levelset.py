@@ -5,7 +5,10 @@ from __future__ import annotations
 import math
 
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("timm")
+pytest.importorskip("scipy")
 
 from scripts.train_track1_rh_nbnet import (
     ENRICHED_PHYSICS_CHANNELS,

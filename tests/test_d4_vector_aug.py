@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-import torch
+import pytest
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("scipy")
+pytest.importorskip("sklearn")
 
 from wildfire_front.ml.d4_vector_aug import (
     WSTS_VECTOR_CHANNEL_PAIRS,

@@ -5,6 +5,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
+
+pytest.importorskip("torch")
+pytest.importorskip("scipy")
+pytest.importorskip("sklearn")
 
 from scripts.train_track3_fcer_dudes import _CompactStudentBackbone, run_dudes_calibration
 from wildfire_front.ml.calibration_fit_contract import require_cache_contract

@@ -7,7 +7,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("timm")
+pytest.importorskip("h5py")
+pytest.importorskip("scipy")
 
 from scripts.train_track2_v2_smallfire import (
     WSTS_SEALED_TEST_YEAR,

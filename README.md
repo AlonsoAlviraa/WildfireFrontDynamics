@@ -71,8 +71,11 @@ WildfireFrontDynamics
 ### Installation
 
 ```bash
+# Full ML, visualization, and test stack (matches CI)
+python -m pip install -e ".[ml,viz,dev]"
+
+# Core geospatial CLI & decision-service stack only (without PyTorch/ML extras)
 python -m pip install -e ".[dev]"
-python -m pip install shapely pyproj
 ```
 
 *(Optional local weights/fixtures installer for dual demos: `python scripts/install_dual_weights.py`)*

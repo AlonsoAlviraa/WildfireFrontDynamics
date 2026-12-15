@@ -6,7 +6,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
+
+torch = pytest.importorskip("torch")
+pytest.importorskip("timm")
+pytest.importorskip("scipy")
 
 from scripts.train_track1_rh_nbnet import (
     ENRICHED_IN_CHANNELS,

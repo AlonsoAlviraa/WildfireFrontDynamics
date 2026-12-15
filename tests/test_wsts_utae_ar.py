@@ -6,10 +6,13 @@ import json
 import pickle
 from pathlib import Path
 
-import h5py
 import numpy as np
 import pytest
-import torch
+
+h5py = pytest.importorskip("h5py")
+torch = pytest.importorskip("torch")
+pytest.importorskip("timm")
+pytest.importorskip("scipy")
 from torch.utils.data import DataLoader, Dataset, SequentialSampler
 
 from scripts.train_track2_wsts_utae_ar import (
