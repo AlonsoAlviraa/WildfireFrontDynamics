@@ -160,7 +160,9 @@ def evaluate_fcer_metrics(
         lo, hi = edges[b_idx], edges[b_idx + 1]
         in_bin = (conf >= lo) & (conf <= hi if b_idx == num_ece_bins - 1 else conf < hi)
         if in_bin.any():
-            ece += float(in_bin.mean()) * abs(float(correct[in_bin].mean()) - float(conf[in_bin].mean()))
+            ece += float(in_bin.mean()) * abs(
+                float(correct[in_bin].mean()) - float(conf[in_bin].mean())
+            )
 
     # Error-detection AUROC / AUPRC: does uncertainty identify misclassified pixels?
     errors = ((pf >= threshold) != (yf > 0.5)).astype(np.int64)
@@ -182,7 +184,9 @@ def evaluate_fcer_metrics(
     }
 
 
-def ensemble_predictive_uncertainty(member_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def ensemble_predictive_uncertainty(
+    member_logits: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute ensemble mean probability and mutual-information epistemic uncertainty [B, 1, H, W]."""
     if member_logits.ndim != 5:
         raise ValueError("Expected member_logits shape [M, B, 1, H, W]")
@@ -203,20 +207,56 @@ class DUDESStudentWrapper(nn.Module):
         *,
         uncertainty_hidden: int = 32,
         decouple_uq_head: bool = True,
+        feature_channels: int = 0,
+        dual_uq_heads: bool = False,
+        delta_scale: float = 0.25,
     ) -> None:
         super().__init__()
         self.base_model = base_model
         self.decouple_uq_head = bool(decouple_uq_head)
-        # Refines single-pass logits + spatial uncertainty head from (logit, |grad_logit|, local_var)
-        self.uq_head = nn.Sequential(
-            nn.Conv2d(4, uncertainty_hidden, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(uncertainty_hidden, uncertainty_hidden, kernel_size=3, padding=1, bias=False),
-            nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
-            nn.SiLU(inplace=True),
-            nn.Conv2d(uncertainty_hidden, 2, kernel_size=1),  # [delta_logit, raw_log_uq]
-        )
+        self.feature_channels = int(feature_channels)
+        self.dual_uq_heads = bool(dual_uq_heads)
+        self.delta_scale = float(delta_scale)
+        self.last_aux: dict[str, torch.Tensor] = {}
+
+        in_uq_ch = 4 + max(0, self.feature_channels)
+        out_uq_ch = 3 if self.dual_uq_heads else 2
+        if self.feature_channels > 0 or self.dual_uq_heads:
+            # Multi-scale un-detached boundary + representation head: [delta_logit, aleatoric/raw_uq, (epistemic)]
+            self.uq_head = nn.Sequential(
+                nn.Conv2d(in_uq_ch, uncertainty_hidden, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(
+                    uncertainty_hidden,
+                    uncertainty_hidden,
+                    kernel_size=3,
+                    padding=2,
+                    dilation=2,
+                    bias=False,
+                ),
+                nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(
+                    uncertainty_hidden, uncertainty_hidden, kernel_size=3, padding=1, bias=False
+                ),
+                nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(uncertainty_hidden, out_uq_ch, kernel_size=1),
+            )
+        else:
+            # Legacy 4-channel lightweight head: [delta_logit, raw_log_uq]
+            self.uq_head = nn.Sequential(
+                nn.Conv2d(4, uncertainty_hidden, kernel_size=3, padding=1, bias=False),
+                nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(
+                    uncertainty_hidden, uncertainty_hidden, kernel_size=3, padding=1, bias=False
+                ),
+                nn.GroupNorm(min(8, uncertainty_hidden), uncertainty_hidden),
+                nn.SiLU(inplace=True),
+                nn.Conv2d(uncertainty_hidden, 2, kernel_size=1),  # [delta_logit, raw_log_uq]
+            )
         # Zero-init channel 0 (delta_logit) so student starts cleanly on base_model logits
         out_conv = self.uq_head[-1]
         assert isinstance(out_conv, nn.Conv2d)
@@ -226,9 +266,18 @@ class DUDESStudentWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor, **kwargs: Any) -> tuple[torch.Tensor, torch.Tensor]:
         raw_out = self.base_model(x, **kwargs)
-        logits = raw_out["logits"] if isinstance(raw_out, dict) else raw_out
+        feat: torch.Tensor | None = None
+        if isinstance(raw_out, dict):
+            logits = raw_out["logits"]
+            feat = raw_out.get("features")
+        elif isinstance(raw_out, tuple):
+            logits, feat = raw_out[0], raw_out[1]
+        else:
+            logits = raw_out
         if logits.ndim != 4 or logits.shape[1] != 1:
-            raise ValueError(f"Expected single-channel logits [B, 1, H, W], got {tuple(logits.shape)}")
+            raise ValueError(
+                f"Expected single-channel logits [B, 1, H, W], got {tuple(logits.shape)}"
+            )
 
         logits_u = logits.detach() if self.decouple_uq_head else logits
         prob = torch.sigmoid(logits_u)
@@ -238,21 +287,59 @@ class DUDESStudentWrapper(nn.Module):
         local_avg = functional.avg_pool2d(prob, kernel_size=5, stride=1, padding=2)
         local_var = (prob - local_avg).abs()
 
-        uq_in = torch.cat((logits_u, prob, grad_mag, local_var), dim=1)
+        parts = [logits_u, prob, grad_mag, local_var]
+        if self.feature_channels > 0:
+            if feat is None or feat.ndim != 4 or feat.shape[1] != self.feature_channels:
+                raise ValueError(
+                    f"Expected base_model feature map [B, {self.feature_channels}, H, W], got "
+                    f"{None if feat is None else tuple(feat.shape)}"
+                )
+            parts.append(feat.detach() if self.decouple_uq_head else feat)
+
+        uq_in = torch.cat(parts, dim=1)
         out = self.uq_head(uq_in)
-        refined_logits = logits + 0.25 * out[:, 0:1]
+        refined_logits = logits + self.delta_scale * out[:, 0:1]
+        if self.dual_uq_heads:
+            p_ref = torch.sigmoid(
+                refined_logits.detach() if self.decouple_uq_head else refined_logits
+            ).clamp(1e-6, 1.0 - 1e-6)
+            pred_ent = -(p_ref * torch.log(p_ref) + (1.0 - p_ref) * torch.log1p(-p_ref))
+            aleatoric_res = functional.softplus(out[:, 1:2])
+            epistemic_comp = functional.softplus(out[:, 2:3])
+            combined_uq = 0.50 * pred_ent + 0.50 * aleatoric_res + epistemic_comp
+            self.last_aux = {
+                "pred_entropy": pred_ent,
+                "aleatoric_uq": aleatoric_res,
+                "epistemic_uq": epistemic_comp,
+            }
+            return refined_logits, combined_uq
         epistemic_uq = functional.softplus(out[:, 1:2])
+        self.last_aux = {"epistemic_uq": epistemic_uq}
         return refined_logits, epistemic_uq
 
 
 class DUDESDistillationLoss(nn.Module):
     """Joint boundary-weighted distillation from deep ensemble mean + epistemic uncertainty."""
 
-    def __init__(self, *, w_prob: float = 1.0, w_uq: float = 1.0, fcer_weight: float = 3.0) -> None:
+    def __init__(
+        self,
+        *,
+        w_prob: float = 1.0,
+        w_uq: float = 1.0,
+        fcer_weight: float = 3.0,
+        w_rank: float = 0.0,
+        w_gt_bce: float = 0.0,
+        w_epistemic: float = 0.0,
+        rank_margin_scale: float = 8.0,
+    ) -> None:
         super().__init__()
-        self.w_prob = w_prob
-        self.w_uq = w_uq
-        self.fcer_weight = fcer_weight
+        self.w_prob = float(w_prob)
+        self.w_uq = float(w_uq)
+        self.fcer_weight = float(fcer_weight)
+        self.w_rank = float(w_rank)
+        self.w_gt_bce = float(w_gt_bce)
+        self.w_epistemic = float(w_epistemic)
+        self.rank_margin_scale = float(rank_margin_scale)
 
     def forward(
         self,
@@ -262,6 +349,9 @@ class DUDESDistillationLoss(nn.Module):
         teacher_epistemic_uq: torch.Tensor,
         *,
         fcer_region: torch.Tensor | None = None,
+        targets: torch.Tensor | None = None,
+        student_epistemic_uq: torch.Tensor | None = None,
+        teacher_epistemic_mi: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         weights = (
             1.0 + (self.fcer_weight - 1.0) * fcer_region.to(dtype=student_logits.dtype)
@@ -282,7 +372,65 @@ class DUDESDistillationLoss(nn.Module):
         )
         uq_loss = (uq_loss_map * weights).mean() / weights.mean().clamp_min(1e-6)
         total = self.w_prob * prob_loss + self.w_uq * uq_loss
-        return {"total": total, "prob_kl": prob_loss, "uq_l1": uq_loss}
+
+        gt_bce = student_logits.sum() * 0.0
+        if self.w_gt_bce > 0.0 and targets is not None:
+            tgt_f = targets.to(dtype=student_logits.dtype)
+            gt_bce_map = functional.binary_cross_entropy_with_logits(
+                student_logits, tgt_f, reduction="none"
+            )
+            gt_bce = (gt_bce_map * weights).mean() / weights.mean().clamp_min(1e-6)
+            total = total + self.w_gt_bce * gt_bce
+
+        ep_loss = student_logits.sum() * 0.0
+        if (
+            self.w_epistemic > 0.0
+            and student_epistemic_uq is not None
+            and teacher_epistemic_mi is not None
+        ):
+            ep_map = functional.smooth_l1_loss(
+                torch.log1p(student_epistemic_uq * 10.0),
+                torch.log1p(teacher_epistemic_mi * 10.0),
+                reduction="none",
+            )
+            ep_loss = (ep_map * weights).mean() / weights.mean().clamp_min(1e-6)
+            total = total + self.w_epistemic * ep_loss
+
+        rank_loss = student_logits.sum() * 0.0
+        if self.w_rank > 0.0 and targets is not None:
+            with torch.amp.autocast(student_logits.device.type, enabled=False):
+                reg_m = (
+                    (fcer_region > 0.5)
+                    if fcer_region is not None
+                    else torch.ones_like(student_logits, dtype=torch.bool)
+                )
+                lg_f = student_logits.detach().float()
+                y_f = targets.float() > 0.5
+                errs = ((lg_f >= 0.0) != y_f) & reg_m
+                corrs = ((lg_f >= 0.0) == y_f) & reg_m
+                u_f = student_uq.float()
+                u_err = u_f[errs]
+                u_corr = u_f[corrs]
+                if u_err.numel() > 0 and u_corr.numel() > 0:
+                    k_max = 192
+                    if u_err.numel() > k_max:
+                        idx_e = torch.randperm(u_err.numel(), device=u_err.device)[:k_max]
+                        u_err = u_err[idx_e]
+                    if u_corr.numel() > k_max:
+                        idx_c = torch.randperm(u_corr.numel(), device=u_corr.device)[:k_max]
+                        u_corr = u_corr[idx_c]
+                    diff = u_err.unsqueeze(1) - u_corr.unsqueeze(0)
+                    rank_loss = functional.softplus(-diff * self.rank_margin_scale).mean()
+                    total = total + self.w_rank * rank_loss
+
+        return {
+            "total": total,
+            "prob_kl": prob_loss,
+            "uq_l1": uq_loss,
+            "gt_bce": gt_bce,
+            "epistemic_l1": ep_loss,
+            "uq_rank": rank_loss,
+        }
 
 
 def _build_event_patches(
@@ -319,7 +467,9 @@ def _fit_grouped_temperature(
             ev_losses = []
             for z0, y in patches:
                 z = z0 / temp
-                ev_losses.append(float((np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z)))).mean()))
+                ev_losses.append(
+                    float((np.maximum(z, 0.0) - z * y + np.log1p(np.exp(-np.abs(z)))).mean())
+                )
             if ev_losses:
                 per_ev.append(float(np.mean(ev_losses)))
         return float(np.mean(per_ev)) if per_ev else 0.0
@@ -368,7 +518,9 @@ def calibrate_event_grouped_oof_probs(
     else:
         logit_cut = math.log(mask_threshold / max(1e-6, 1.0 - mask_threshold))
         base_pred = logits >= logit_cut
-        event_masks = [compute_asd_and_fcer_mask(base_pred[i], targets[i])[1] for i in range(logits.shape[0])]
+        event_masks = [
+            compute_asd_and_fcer_mask(base_pred[i], targets[i])[1] for i in range(logits.shape[0])
+        ]
     ev_patches = _build_event_patches(logits, targets, event_strs, event_masks)
     temp_star = _fit_grouped_temperature(ev_patches, unique_events)
     if len(unique_events) >= 2:
@@ -382,7 +534,9 @@ def calibrate_event_grouped_oof_probs(
             fold_temps.append(temp_f)
             for idx, ev_name in enumerate(event_strs):
                 if fold_of_ev[ev_name] == f_idx:
-                    probs_oof[idx] = 1.0 / (1.0 + np.exp(-np.clip(logits[idx] / temp_f, -40.0, 40.0)))
+                    probs_oof[idx] = 1.0 / (
+                        1.0 + np.exp(-np.clip(logits[idx] / temp_f, -40.0, 40.0))
+                    )
         return probs_oof, temp_star, fold_temps
     probs_full = 1.0 / (1.0 + np.exp(-np.clip(logits / temp_star, -40.0, 40.0)))
     return probs_full, temp_star, []
@@ -415,7 +569,9 @@ def fit_event_grouped_temperature_and_contract(
         event_masks = [region_stack[i] for i in range(logits.shape[0])]
         pre_region: tuple[np.ndarray, list[float]] = (region_stack, list(asd_vals))
     else:
-        asd_and_masks = [compute_asd_and_fcer_mask(base_pred[i], targets[i]) for i in range(logits.shape[0])]
+        asd_and_masks = [
+            compute_asd_and_fcer_mask(base_pred[i], targets[i]) for i in range(logits.shape[0])
+        ]
         event_masks = [m for _, m in asd_and_masks]
         region_stack = np.stack(event_masks, axis=0)
         if not region_stack.any():
@@ -441,7 +597,9 @@ def fit_event_grouped_temperature_and_contract(
             oof_fold_temps.append(temp_f)
             for idx, ev_name in enumerate(event_strs):
                 if fold_of_ev[ev_name] == f_idx:
-                    probs_oof[idx] = 1.0 / (1.0 + np.exp(-np.clip(logits[idx] / temp_f, -40.0, 40.0)))
+                    probs_oof[idx] = 1.0 / (
+                        1.0 + np.exp(-np.clip(logits[idx] / temp_f, -40.0, 40.0))
+                    )
         probs_eval = probs_oof
     else:
         probs_eval = probs_in_sample
@@ -451,7 +609,9 @@ def fit_event_grouped_temperature_and_contract(
         in_pre: tuple[np.ndarray, list[float]] | None = pre_region
     else:
         eval_pre = pre_region if np.array_equal(probs_eval >= mask_threshold, base_pred) else None
-        in_pre = pre_region if np.array_equal(probs_in_sample >= mask_threshold, base_pred) else None
+        in_pre = (
+            pre_region if np.array_equal(probs_in_sample >= mask_threshold, base_pred) else None
+        )
 
     uq_eval = (
         np.asarray(student_uq, dtype=np.float64)
@@ -511,8 +671,11 @@ def fit_omega_band_card_calibrator(
     *,
     brier_good_cutoff: float = 0.08,
     n_splits: int = 5,
+    stratify_empty_band: bool = False,
+    include_extended_features: bool = False,
+    conformal_risk_alphas: Sequence[float] = (0.08, 0.10, 0.12),
 ) -> dict[str, Any]:
-    """Fit L2-Platt card-level calibrator over Omega_band features [mean_u, q95_u, is_empty_band]."""
+    """Fit L2-Platt card-level calibrator over Omega_band with optional empty/active stratification & CRC."""
     from sklearn.linear_model import LogisticRegression
     from sklearn.model_selection import GroupKFold
 
@@ -524,39 +687,94 @@ def fit_omega_band_card_calibrator(
     if n == 0 or len(event_ids) != n:
         raise ValueError("probs and event_ids must be non-empty with equal length")
 
-    feats = np.zeros((n, 3), dtype=np.float64)
+    feat_names = (
+        ["mean_u", "q95_u", "mean_entropy", "band_area_log", "max_prob", "is_empty_band"]
+        if include_extended_features
+        else ["mean_u", "q95_u", "is_empty_band"]
+    )
+    n_feats = len(feat_names)
+    feats = np.zeros((n, n_feats), dtype=np.float64)
+    has_band_arr = np.zeros((n,), dtype=bool)
     y_card = np.zeros((n,), dtype=np.int64)
+    brier_vals = np.zeros((n,), dtype=np.float64)
     ev_arr = np.asarray([str(e) for e in event_ids], dtype=object)
 
     for i in range(n):
         m_i = b_arr[i]
-        has_band = bool(m_i.any()) and (bool(y_arr[i].any()) or bool((p_arr[i] >= 0.5).any()))
+        has_band = bool(m_i.any()) and bool((p_arr[i] >= 0.5).any())
+        has_band_arr[i] = has_band
         vals = u_arr[i][m_i] if has_band else u_arr[i].reshape(-1)
-        feats[i, 0] = float(np.mean(vals))
-        feats[i, 1] = float(np.percentile(vals, 95.0))
-        feats[i, 2] = 0.0 if has_band else 1.0
         pf = np.clip(p_arr[i][m_i] if has_band else p_arr[i].reshape(-1), 1e-6, 1.0 - 1e-6)
         yf = (y_arr[i][m_i] if has_band else y_arr[i].reshape(-1)).astype(np.float64)
         brier_i = float(np.mean((pf - yf) ** 2))
+        brier_vals[i] = brier_i
         y_card[i] = 1 if brier_i <= float(brier_good_cutoff) else 0
+        if include_extended_features:
+            ent_vals = -(pf * np.log(pf) + (1.0 - pf) * np.log1p(-pf))
+            feats[i, 0] = float(np.mean(vals))
+            feats[i, 1] = float(np.percentile(vals, 95.0))
+            feats[i, 2] = float(np.mean(ent_vals))
+            feats[i, 3] = math.log1p(float(m_i.sum())) if has_band else 0.0
+            feats[i, 4] = float(np.max(pf))
+            feats[i, 5] = 0.0 if has_band else 1.0
+        else:
+            feats[i, 0] = float(np.mean(vals))
+            feats[i, 1] = float(np.percentile(vals, 95.0))
+            feats[i, 2] = 0.0 if has_band else 1.0
+
+    def _fit_pred_lr(x_tr: np.ndarray, y_tr: np.ndarray, x_va: np.ndarray) -> np.ndarray:
+        if x_tr.shape[0] == 0 or len(np.unique(y_tr)) < 2:
+            fill = 0.5 if x_tr.shape[0] == 0 else float(np.clip(np.mean(y_tr), 0.02, 0.98))
+            return np.full((x_va.shape[0],), fill, dtype=np.float64)
+        clf = LogisticRegression(C=1.0, max_iter=500)
+        clf.fit(x_tr, y_tr)
+        return clf.predict_proba(x_va)[:, 1]
+
+    def _ece_5bin(p_vec: np.ndarray, y_vec: np.ndarray) -> float:
+        bins = np.linspace(0.0, 1.0, 6)
+        ece_v = 0.0
+        for b_i in range(5):
+            lo, hi = bins[b_i], bins[b_i + 1]
+            in_b = (p_vec >= lo) & (p_vec <= hi if b_i == 4 else p_vec < hi)
+            if in_b.any():
+                ece_v += float(in_b.mean()) * abs(
+                    float(y_vec[in_b].mean()) - float(p_vec[in_b].mean())
+                )
+        return float(ece_v)
 
     unique_ev = sorted({str(e) for e in event_ids})
     k = min(int(n_splits), len(unique_ev))
     oof_conf = np.zeros((n,), dtype=np.float64)
+    use_cols = slice(0, n_feats - 1) if stratify_empty_band else slice(0, n_feats)
+
     if k >= 2:
         gkf = GroupKFold(n_splits=k)
         for tr_idx, va_idx in gkf.split(feats, y_card, groups=ev_arr):
-            y_tr = y_card[tr_idx]
-            if len(np.unique(y_tr)) < 2:
-                oof_conf[va_idx] = float(np.clip(np.mean(y_tr), 0.05, 0.95))
+            if not stratify_empty_band:
+                oof_conf[va_idx] = _fit_pred_lr(feats[tr_idx], y_card[tr_idx], feats[va_idx])
             else:
-                clf = LogisticRegression(C=1.0, max_iter=500)
-                clf.fit(feats[tr_idx], y_tr)
-                oof_conf[va_idx] = clf.predict_proba(feats[va_idx])[:, 1]
+                for band_state in (True, False):
+                    tr_s = tr_idx[has_band_arr[tr_idx] == band_state]
+                    va_s = va_idx[has_band_arr[va_idx] == band_state]
+                    if va_s.size == 0:
+                        continue
+                    if tr_s.size >= 8 and len(np.unique(y_card[tr_s])) >= 2:
+                        oof_conf[va_s] = _fit_pred_lr(
+                            feats[tr_s, use_cols], y_card[tr_s], feats[va_s, use_cols]
+                        )
+                    else:
+                        # Fall back smoothly if stratum lacks positives/negatives in training fold
+                        oof_conf[va_s] = (
+                            float(np.clip(np.mean(y_card[tr_s]), 0.02, 0.98))
+                            if tr_s.size > 0
+                            else _fit_pred_lr(feats[tr_idx], y_card[tr_idx], feats[va_idx])[
+                                has_band_arr[va_idx] == band_state
+                            ]
+                        )
     else:
         oof_conf[:] = float(np.clip(np.mean(y_card), 0.05, 0.95))
 
-    deploy_coef = [0.0, 0.0, 0.0]
+    deploy_coef = [0.0] * n_feats
     deploy_intercept = 0.0
     if len(np.unique(y_card)) >= 2:
         full_clf = LogisticRegression(C=1.0, max_iter=500)
@@ -564,29 +782,157 @@ def fit_omega_band_card_calibrator(
         deploy_coef = [float(v) for v in full_clf.coef_[0].tolist()]
         deploy_intercept = float(full_clf.intercept_[0])
 
-    # Event-grouped ECE across 5 bins
-    bins = np.linspace(0.0, 1.0, 6)
-    oof_ece = 0.0
-    for b_i in range(5):
-        lo, hi = bins[b_i], bins[b_i + 1]
-        in_b = (oof_conf >= lo) & (oof_conf <= hi if b_i == 4 else oof_conf < hi)
-        if in_b.any():
-            oof_ece += float(in_b.mean()) * abs(float(y_card[in_b].mean()) - float(oof_conf[in_b].mean()))
+    strata_deploy: dict[str, Any] = {}
+    if stratify_empty_band:
+        for s_name, band_state in (("active_band", True), ("empty_band", False)):
+            mask_s = has_band_arr == band_state
+            if mask_s.any() and len(np.unique(y_card[mask_s])) >= 2:
+                s_clf = LogisticRegression(C=1.0, max_iter=500)
+                s_clf.fit(feats[mask_s, use_cols], y_card[mask_s])
+                strata_deploy[s_name] = {
+                    "n_samples": int(mask_s.sum()),
+                    "positive_rate": float(np.mean(y_card[mask_s])),
+                    "oof_ece": _ece_5bin(oof_conf[mask_s], y_card[mask_s]),
+                    "coef": [float(v) for v in s_clf.coef_[0].tolist()],
+                    "intercept": float(s_clf.intercept_[0]),
+                }
+
+    oof_ece = _ece_5bin(oof_conf, y_card)
+
+    # Strictly nested, event-grouped OOF Split-Conformal Risk Control (Angelopoulos et al.)
+    # Bounded monotone loss per event e: L_e(tau) = mean_{i in e}(brier_i * 1[conf_i >= tau]) in [0, 1].
+    # Finite-sample UCB uses independent event count n_ev_tr (NOT correlated card count n_tr).
+    crc_reports: dict[str, Any] = {}
+    if k >= 2 and conformal_risk_alphas:
+        gkf_crc = GroupKFold(n_splits=k)
+        tau_grid = np.linspace(0.05, 0.95, 91)
+        # Precompute strictly nested per-fold (c_tr_inner_oof, c_va) once per outer fold.
+        nested_folds: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        for tr_idx, va_idx in gkf_crc.split(feats, y_card, groups=ev_arr):
+            ev_tr = ev_arr[tr_idx]
+            u_ev_tr = np.unique(ev_tr)
+            k_in = min(int(n_splits), int(u_ev_tr.size))
+            c_tr_in = np.zeros((tr_idx.size,), dtype=np.float64)
+            if k_in >= 2:
+                gkf_in = GroupKFold(n_splits=k_in)
+                for in_tr, in_va in gkf_in.split(feats[tr_idx], y_card[tr_idx], groups=ev_tr):
+                    if not stratify_empty_band:
+                        c_tr_in[in_va] = _fit_pred_lr(
+                            feats[tr_idx[in_tr]], y_card[tr_idx[in_tr]], feats[tr_idx[in_va]]
+                        )
+                    else:
+                        for band_state in (True, False):
+                            itr_s = in_tr[has_band_arr[tr_idx[in_tr]] == band_state]
+                            iva_s = in_va[has_band_arr[tr_idx[in_va]] == band_state]
+                            if iva_s.size == 0:
+                                continue
+                            if itr_s.size >= 8 and len(np.unique(y_card[tr_idx[itr_s]])) >= 2:
+                                c_tr_in[iva_s] = _fit_pred_lr(
+                                    feats[tr_idx[itr_s], use_cols],
+                                    y_card[tr_idx[itr_s]],
+                                    feats[tr_idx[iva_s], use_cols],
+                                )
+                            else:
+                                c_tr_in[iva_s] = (
+                                    float(np.clip(np.mean(y_card[tr_idx[itr_s]]), 0.02, 0.98))
+                                    if itr_s.size > 0
+                                    else _fit_pred_lr(
+                                        feats[tr_idx[in_tr]],
+                                        y_card[tr_idx[in_tr]],
+                                        feats[tr_idx[iva_s]],
+                                    )
+                                )
+            else:
+                c_tr_in[:] = float(np.clip(np.mean(y_card[tr_idx]), 0.05, 0.95))
+
+            if not stratify_empty_band:
+                c_va = _fit_pred_lr(feats[tr_idx], y_card[tr_idx], feats[va_idx])
+            else:
+                c_va = np.zeros((va_idx.size,), dtype=np.float64)
+                for band_state in (True, False):
+                    tr_s = tr_idx[has_band_arr[tr_idx] == band_state]
+                    va_local = np.nonzero(has_band_arr[va_idx] == band_state)[0]
+                    if va_local.size == 0:
+                        continue
+                    va_s = va_idx[va_local]
+                    if tr_s.size >= 8 and len(np.unique(y_card[tr_s])) >= 2:
+                        c_va[va_local] = _fit_pred_lr(
+                            feats[tr_s, use_cols], y_card[tr_s], feats[va_s, use_cols]
+                        )
+                    else:
+                        c_va[va_local] = (
+                            float(np.clip(np.mean(y_card[tr_s]), 0.02, 0.98))
+                            if tr_s.size > 0
+                            else _fit_pred_lr(feats[tr_idx], y_card[tr_idx], feats[va_s])
+                        )
+            nested_folds.append((tr_idx, va_idx, c_tr_in, c_va))
+
+        for alpha in conformal_risk_alphas:
+            alpha_f = float(alpha)
+            oof_accept = np.zeros((n,), dtype=bool)
+            fold_taus: list[float] = []
+            fold_n_ev: list[int] = []
+            for tr_idx, va_idx, c_tr, c_va in nested_folds:
+                b_tr = brier_vals[tr_idx]
+                ev_tr = ev_arr[tr_idx]
+                u_ev_tr = np.unique(ev_tr)
+                n_ev_tr = float(u_ev_tr.size)
+                fold_n_ev.append(int(u_ev_tr.size))
+                ev_masks = [ev_tr == e for e in u_ev_tr]
+                chosen_tau = float(tau_grid[-1])
+                for cand_t in tau_grid:
+                    acc_tr = c_tr >= float(cand_t)
+                    # Monotone event-level bounded loss: mean accepted Brier loss per event.
+                    ev_losses = [
+                        float(np.mean(b_tr[m_e] * acc_tr[m_e].astype(np.float64)))
+                        for m_e in ev_masks
+                    ]
+                    risk_ucb = (float(sum(ev_losses)) + 1.0) / (n_ev_tr + 1.0)
+                    if risk_ucb <= alpha_f:
+                        chosen_tau = float(cand_t)
+                        break
+                fold_taus.append(chosen_tau)
+                oof_accept[va_idx] = c_va >= chosen_tau
+            acc_count = int(oof_accept.sum())
+            ev_oof_risks = [
+                float(np.mean(brier_vals[ev_arr == e] * oof_accept[ev_arr == e].astype(np.float64)))
+                for e in unique_ev
+            ]
+            crc_reports[f"alpha_{alpha_f:.2f}"] = {
+                "alpha": alpha_f,
+                "crc_granularity": "event_grouped_nested_oof",
+                "mean_train_events": float(np.mean(fold_n_ev)),
+                "mean_oof_tau": float(np.mean(fold_taus)),
+                "oof_abstain_fraction": float(1.0 - (acc_count / max(1, n))),
+                "oof_accepted_fraction": float(acc_count / max(1, n)),
+                "oof_event_mean_risk": float(np.mean(ev_oof_risks)) if ev_oof_risks else 0.0,
+                "oof_accepted_mean_brier": float(np.mean(brier_vals[oof_accept]))
+                if acc_count > 0
+                else 0.0,
+                "oof_accepted_pass_rate": float(np.mean(y_card[oof_accept]))
+                if acc_count > 0
+                else 0.0,
+            }
 
     return {
         "schema": "wfd_omega_band_l2_platt_v1",
-        "features": ["mean_u", "q95_u", "is_empty_band"],
+        "features": feat_names,
+        "stratified_empty_band": bool(stratify_empty_band),
+        "strata": strata_deploy,
         "brier_good_cutoff": float(brier_good_cutoff),
         "n_samples": n,
         "n_events": len(unique_ev),
         "positive_rate": float(np.mean(y_card)),
+        "mean_card_brier": float(np.mean(brier_vals)),
         "oof_card_brier": float(np.mean((oof_conf - y_card.astype(np.float64)) ** 2)),
         "oof_card_ece": float(oof_ece),
         "oof_min_confidence": float(np.min(oof_conf)),
         "oof_p10_confidence": float(np.percentile(oof_conf, 10.0)),
         "oof_max_confidence": float(np.max(oof_conf)),
+        "oof_abstain_fraction_035": float(np.mean(oof_conf < 0.35)),
         "oof_abstain_fraction_045": float(np.mean(oof_conf < 0.45)),
         "breaks_045_abstain_gate": bool(float(np.min(oof_conf)) < 0.45),
+        "conformal_risk_control": crc_reports,
         "coef": deploy_coef,
         "intercept": deploy_intercept,
     }

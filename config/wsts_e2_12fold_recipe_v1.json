@@ -1,0 +1,65 @@
+{
+  "schema": "wfd_track2_e2_12fold_recipe_v1",
+  "created_utc": "2026-12-16T18:50:00Z",
+  "description": "Locked Track 2 E2-Fast 12-fold LOYO recipe (strictly disjoint from frozen E1).",
+  "members": [
+    {
+      "slug": "m_convnext_tiny",
+      "backbone": "convnext_tiny",
+      "feature_subset": "all",
+      "drop_path_rate": 0.1,
+      "seed": 42
+    },
+    {
+      "slug": "m_resnet34d",
+      "backbone": "resnet34d",
+      "feature_subset": "all",
+      "drop_path_rate": 0.1,
+      "seed": 42
+    }
+  ],
+  "hyperparameters": {
+    "rollout_steps": 1,
+    "rollout_weight": 0.0,
+    "loss_mode": "bce_tsdf",
+    "bce_pos_weight": 10.0,
+    "soft_dice_weight": 0.0,
+    "tsdf_weight": 0.02,
+    "size_pivot_pixels": 150.0,
+    "min_sample_weight": 0.85,
+    "max_sample_weight": 1.35,
+    "epochs": 16,
+    "batch_size": 24,
+    "lr": 0.0003,
+    "encoder_lr_mult": 0.5,
+    "ema_decay": 0.995,
+    "eval_start": 12,
+    "eval_every": 4,
+    "attention_heads": 16,
+    "full_res_env_channels": 24,
+    "pretrained": true
+  },
+  "evaluation": {
+    "tile_overlap": 0.5,
+    "tta_views": 4,
+    "tile_batch_size": 64,
+    "single_pass_val": true,
+    "skip_oof_cal": true,
+    "min_member_weight": 0.15,
+    "calibration": "val_only_size_stratified_affine_platt_sm_ef1"
+  },
+  "fold0_dev_gate_receipt": {
+    "source": "outputs/colab_cli/iter8_track2_e2_fast_dev/ITER8_T2_DEV_SUMMARY.json",
+    "val_year": 2020,
+    "val_ap": 0.4997157491321725,
+    "small_ev_lt500_ap": 0.10493646438595382,
+    "val_area_ratio_sm_ef1": 1.0545171339563864,
+    "val_ece_platt": 0.00036883554042574845,
+    "test_evaluated": false
+  },
+  "script_sha256": {
+    "scripts/train_track2_e2_sota.py": "a198c5305410fb339eabdeed6f02385c01d329aac693cd844cef8b6f9018603d",
+    "scripts/eval_track2_e2_12fold.py": "6f696ea54d26bf2f48b11d3e0bcff8e44dd83ffa63594e8dcb78c732f7eafe93",
+    "wildfire_front/ml/wsts_smallfire_v2.py": "a59bcf1905f5ac968e0dc0da879bddd91add05a8f27aeedb83eb6bb5fc71cc83"
+  }
+}

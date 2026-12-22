@@ -112,8 +112,12 @@ def test_firegraph_and_physics_controls_and_sealed_guard() -> None:
 def test_rh_nbnet_wind_advection_control_sensitivity_and_tta() -> None:
     torch.manual_seed(0)
     criterion = DecoupledRandersHurdleLoss()
-    m_none = RandersHurdleNBNet(RHNBNetSpec(in_channels=11, base_channels=16, eikonal_iters=8, control_mode="none"))
-    m_const = RandersHurdleNBNet(RHNBNetSpec(in_channels=11, base_channels=16, eikonal_iters=8, control_mode="constant"))
+    m_none = RandersHurdleNBNet(
+        RHNBNetSpec(in_channels=11, base_channels=16, eikonal_iters=8, control_mode="none")
+    )
+    m_const = RandersHurdleNBNet(
+        RHNBNetSpec(in_channels=11, base_channels=16, eikonal_iters=8, control_mode="constant")
+    )
     m_const.load_state_dict(m_none.state_dict())
 
     x = torch.randn(2, 11, 24, 32)
@@ -151,7 +155,9 @@ def test_rh_nbnet_wind_advection_control_sensitivity_and_tta() -> None:
             "orig_w": 32,
         }
     ]
-    tta_rep = evaluate_gofer_val(m_none, syn_val, torch.device("cpu"), val_batch_size=1, tta_views=4)
+    tta_rep = evaluate_gofer_val(
+        m_none, syn_val, torch.device("cpu"), val_batch_size=1, tta_views=4
+    )
     assert all(np.isfinite(float(v)) for v in tta_rep["pooled_growth_iou"].values())
 
 
@@ -190,9 +196,13 @@ def test_rh_nbnet_masked_hurdle_padding_invariance_and_dormant_vel_isolation() -
 
     assert model.eikonal_param_head.weight.grad is not None
     assert float(model.eikonal_param_head.weight.grad.abs().max()) == 0.0
-    assert model.vel_prior_scale.grad is None or float(model.vel_prior_scale.grad.abs().max()) == 0.0
+    assert (
+        model.vel_prior_scale.grad is None or float(model.vel_prior_scale.grad.abs().max()) == 0.0
+    )
     assert all(p.grad is None or float(p.grad.abs().max()) == 0.0 for p in model.stem.parameters())
-    assert all(p.grad is None or float(p.grad.abs().max()) == 0.0 for p in model.bottleneck.parameters())
+    assert all(
+        p.grad is None or float(p.grad.abs().max()) == 0.0 for p in model.bottleneck.parameters()
+    )
 
     # Mixed tiny + huge scenes in evaluate_gofer_val must isolate budgets cleanly
     syn_mixed = [
@@ -215,7 +225,9 @@ def test_rh_nbnet_masked_hurdle_padding_invariance_and_dormant_vel_isolation() -
             "orig_w": 32,
         },
     ]
-    rep_mixed = evaluate_gofer_val(model, syn_mixed, torch.device("cpu"), val_batch_size=4, tta_views=1)
+    rep_mixed = evaluate_gofer_val(
+        model, syn_mixed, torch.device("cpu"), val_batch_size=4, tta_views=1
+    )
     assert all(np.isfinite(float(v)) for v in rep_mixed["pooled_growth_iou"].values())
 
 
@@ -255,7 +267,9 @@ def test_rh_nbnet_enriched_25ch_dormant_and_real_physics_controls() -> None:
     assert m_none.eikonal_param_head.weight.grad is not None
     assert float(m_none.eikonal_param_head.weight.grad.abs().max()) == 0.0
     assert m_none.vel_prior_scale.grad is None or float(m_none.vel_prior_scale.grad.abs()) == 0.0
-    assert m_none.slope_prior_scale.grad is None or float(m_none.slope_prior_scale.grad.abs()) == 0.0
+    assert (
+        m_none.slope_prior_scale.grad is None or float(m_none.slope_prior_scale.grad.abs()) == 0.0
+    )
     assert m_none.hurdle_mlp[0].weight.grad is not None
     assert float(m_none.hurdle_mlp[0].weight.grad.abs().max()) > 0.0
 
@@ -268,8 +282,13 @@ def test_rh_nbnet_enriched_25ch_dormant_and_real_physics_controls() -> None:
     tgt_act[:, 2, 6:18, 6:18] = 1.0
     criterion(out_act, torch.clamp(tgt_act - cur, min=0.0, max=1.0), cand)["total"].backward()
     assert float(m_none.eikonal_param_head.weight.grad.abs().max()) > 0.0
-    assert m_none.vel_prior_scale.grad is not None and float(m_none.vel_prior_scale.grad.abs()) > 0.0
-    assert m_none.slope_prior_scale.grad is not None and float(m_none.slope_prior_scale.grad.abs()) > 0.0
+    assert (
+        m_none.vel_prior_scale.grad is not None and float(m_none.vel_prior_scale.grad.abs()) > 0.0
+    )
+    assert (
+        m_none.slope_prior_scale.grad is not None
+        and float(m_none.slope_prior_scale.grad.abs()) > 0.0
+    )
 
     # 3. At B=1 with spatially constant HRRR wind, none differs from BOTH constant and shuffled
     m_none.eval()
@@ -288,9 +307,15 @@ def test_rh_nbnet_enriched_25ch_dormant_and_real_physics_controls() -> None:
     z_vec = torch.zeros_like(w)
     z_wh = torch.zeros_like(wh)
     with torch.no_grad():
-        pg_n = m_none(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
-        pg_c = m_const(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
-        pg_s = m_shuf(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)["marginal_prob"]
+        pg_n = m_none(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)[
+            "marginal_prob"
+        ]
+        pg_c = m_const(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)[
+            "marginal_prob"
+        ]
+        pg_s = m_shuf(x_geom, cur, cand, wind_xy=z_vec, slope_xy=z_vec, weather_horizon=z_wh)[
+            "marginal_prob"
+        ]
     assert torch.allclose(pg_n, pg_c, atol=1e-6)
     assert torch.allclose(pg_n, pg_s, atol=1e-6)
 
@@ -321,7 +346,11 @@ def test_gofer_enriched_dataset_and_eval_tta_train_only_stats(tmp_path: Path) ->
     (cov_root / "val").mkdir(parents=True)
 
     rows = []
-    specs = [("train", "2019_Kincade", "c0", 1), ("train", "2020_Glass", "c1", 2), ("val", "2021_Dixie", "v0", 3)]
+    specs = [
+        ("train", "2019_Kincade", "c0", 1),
+        ("train", "2020_Glass", "c1", 2),
+        ("val", "2021_Dixie", "v0", 3),
+    ]
     for split, event, cid, seed_i in specs:
         hist = np.zeros((3, 24, 24), dtype=np.uint8)
         hist[0, 10:12, 10:12] = 1
@@ -337,10 +366,14 @@ def test_gofer_enriched_dataset_and_eval_tta_train_only_stats(tmp_path: Path) ->
             terrain=np.full((2, 24, 24), 0.5 * seed_i, dtype=np.float16),
             upslope_xy=np.full((2, 24, 24), 0.1 * seed_i, dtype=np.float16),
             fuel=np.full((5, 24, 24), 0.8, dtype=np.float16),
-            weather_3x5=np.array([[3.0 * seed_i, -1.5, 25.0 + seed_i, 30.0, 2.2]] * 3, dtype=np.float32),
+            weather_3x5=np.array(
+                [[3.0 * seed_i, -1.5, 25.0 + seed_i, 30.0, 2.2]] * 3, dtype=np.float32
+            ),
             hrrr_valid=np.uint8(1),
         )
-        rows.append({"id": cid, "event": event, "split": split, "path": rel_case, "shape": [24, 24]})
+        rows.append(
+            {"id": cid, "event": event, "split": split, "path": rel_case, "shape": [24, 24]}
+        )
 
     (tmp_path / "DATASET.json").write_text(json.dumps({"cases": rows}), encoding="utf-8")
 
@@ -400,7 +433,9 @@ def test_covariate_dropout_and_inference_control_override() -> None:
     m_11_copy.load_state_dict(m_11.state_dict())
     m_11_copy.eval()
     m_11.eval()
-    assert torch.allclose(m_11(x11, cur, cand)["marginal_prob"], m_11_copy(x11, cur, cand)["marginal_prob"])
+    assert torch.allclose(
+        m_11(x11, cur, cand)["marginal_prob"], m_11_copy(x11, cur, cand)["marginal_prob"]
+    )
     assert torch.isfinite(p11_a).all()
 
     # 2. 25ch covariate_dropout applies stochastic masking only in train() and keeps dormant zero-grad isolation
@@ -435,13 +470,31 @@ def test_covariate_dropout_and_inference_control_override() -> None:
     with torch.no_grad():
         p_eval1 = m_25(x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh)["marginal_prob"]
         p_eval2 = m_25(
-            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="none"
+            x25,
+            cur4,
+            cand4,
+            wind_xy=w,
+            slope_xy=s,
+            weather_horizon=wh,
+            control_mode_override="none",
         )["marginal_prob"]
         p_const = m_25(
-            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="constant"
+            x25,
+            cur4,
+            cand4,
+            wind_xy=w,
+            slope_xy=s,
+            weather_horizon=wh,
+            control_mode_override="constant",
         )["marginal_prob"]
         p_shuf = m_25(
-            x25, cur4, cand4, wind_xy=w, slope_xy=s, weather_horizon=wh, control_mode_override="shuffled"
+            x25,
+            cur4,
+            cand4,
+            wind_xy=w,
+            slope_xy=s,
+            weather_horizon=wh,
+            control_mode_override="shuffled",
         )["marginal_prob"]
     assert torch.allclose(p_eval1, p_eval2, atol=1e-6)
     assert not torch.allclose(p_eval1, p_const, atol=1e-5)
@@ -454,7 +507,11 @@ def test_wind_sign_downwind_and_neutral_constant_tta_seed() -> None:
     from wildfire_front.ml.physics_controls import apply_physics_control
 
     m_rh = build_track1_model(
-        "rh_nbnet", in_channels=11, base_channels=16, eikonal_iters=20, eikonal_solver_mode="selling20"
+        "rh_nbnet",
+        in_channels=11,
+        base_channels=16,
+        eikonal_iters=20,
+        eikonal_solver_mode="selling20",
     )
     m_hj = build_track1_model("hj_nbnet", in_channels=11, base_channels=16, eikonal_iters=8)
     assert m_rh._drift_prior_sign == -1.0
@@ -497,3 +554,134 @@ def test_wind_sign_downwind_and_neutral_constant_tta_seed() -> None:
     rep = evaluate_gofer_val(m_rh, syn_val, torch.device("cpu"), val_batch_size=1, tta_views=4)
     assert "dormant_guarded_iou" in rep
     assert all(0.0 <= float(v) <= 1.0 for v in rep["dormant_guarded_iou"].values())
+
+
+def test_hurdle_weather_gate_upwind_dormant_isolation_and_gofer_ensemble(tmp_path: Path) -> None:
+    import json
+
+    from scripts.train_track1_rh_nbnet import main as gofer_main
+
+    torch.manual_seed(31)
+    m = build_track1_model(
+        "rh_nbnet",
+        in_channels=ENRICHED_IN_CHANNELS,
+        base_channels=16,
+        eikonal_iters=8,
+        weather_horizon_dim=WEATHER_HORIZON_DIM,
+        physics_feature_channels=ENRICHED_PHYSICS_CHANNELS,
+        covariate_dropout=0.25,
+        eikonal_solver_mode="selling20",
+        hurdle_weather_residual_gate=True,
+    )
+    crit = DecoupledRandersHurdleLoss(hurdle_pos_weight=1.8, w_upwind=0.08)
+    x = torch.randn(2, ENRICHED_IN_CHANNELS, 24, 24)
+    cur = torch.zeros(2, 1, 24, 24)
+    cur[:, :, 10:14, 10:14] = 1.0
+    cand = torch.ones(2, 1, 24, 24) - cur
+    w = torch.randn(2, 2, 24, 24)
+    s = torch.randn(2, 2, 24, 24)
+    wh = torch.randn(2, 3, WEATHER_HORIZON_DIM)
+
+    # All-dormant frame MUST STILL yield zero Eikonal velocity gradient even with w_upwind > 0
+    m.train()
+    m.zero_grad()
+    out_d = m(x, cur, cand, wind_xy=w, slope_xy=s, weather_horizon=wh)
+    loss_d = crit(out_d, torch.zeros(2, 3, 24, 24), cand, wind_xy=w, slope_xy=s)
+    loss_d["total"].backward()
+    assert m.eikonal_param_head.weight.grad is not None
+    assert float(m.eikonal_param_head.weight.grad.abs().max()) == 0.0
+    assert m.wh_gate is not None and m.wh_gate.grad is not None
+    assert m.cov_gate_logits is not None and m.cov_gate_logits.grad is not None
+
+    # Save two small checkpoints and verify --eval-ensemble-ckpts on synthetic GOFER VAL data
+    ck1 = tmp_path / "ck1.pt"
+    ck2 = tmp_path / "ck2.pt"
+    ck_payload = {
+        "model": m.state_dict(),
+        "args": {
+            "arch": "rh_nbnet",
+            "base_channels": 16,
+            "eikonal_iters": 8,
+            "eikonal_solver": "selling20",
+            "hurdle_weather_gate": "True",
+        },
+    }
+    torch.save(ck_payload, ck1)
+    torch.save(ck_payload, ck2)
+
+    ds_root = tmp_path / "gofer_syn"
+    (ds_root / "train").mkdir(parents=True)
+    (ds_root / "val").mkdir(parents=True)
+    hist = np.zeros((3, 24, 24), dtype=np.uint8)
+    hist[:, 10:14, 10:14] = 1
+    tgts = np.repeat(hist[-1:], 3, axis=0)
+    tgts[1, 9:15, 9:15] = 1
+    tgts[2, 8:16, 8:16] = 1
+    np.savez_compressed(ds_root / "train" / "c1.npz", history=hist, targets=tgts, solar_hour=14.0)
+    np.savez_compressed(ds_root / "val" / "v1.npz", history=hist, targets=tgts, solar_hour=15.0)
+    (ds_root / "DATASET.json").write_text(
+        json.dumps(
+            {
+                "cases": [
+                    {"id": "c1", "event": "2019_Train", "split": "train", "path": "train/c1.npz"},
+                    {"id": "v1", "event": "2020_Val", "split": "val", "path": "val/v1.npz"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Minimal 11ch ensemble eval test cleanly uses stored 11ch ckpt
+    m11 = build_track1_model(
+        "rh_nbnet",
+        in_channels=11,
+        base_channels=16,
+        eikonal_iters=8,
+        eikonal_solver_mode="selling20",
+    )
+    torch.save(
+        {
+            "model": m11.state_dict(),
+            "args": {
+                "arch": "rh_nbnet",
+                "base_channels": 16,
+                "eikonal_iters": 8,
+                "eikonal_solver": "selling20",
+            },
+        },
+        ck1,
+    )
+    torch.save(
+        {
+            "model": m11.state_dict(),
+            "args": {
+                "arch": "rh_nbnet",
+                "base_channels": 16,
+                "eikonal_iters": 8,
+                "eikonal_solver": "selling20",
+            },
+        },
+        ck2,
+    )
+    ens_out = tmp_path / "gofer_ens"
+    rc = gofer_main(
+        [
+            "--data-root",
+            str(ds_root),
+            "--out-dir",
+            str(ens_out),
+            "--eval-tta",
+            "2",
+            "--run-inference-controls",
+            "--eval-ensemble-ckpts",
+            str(ck1),
+            str(ck2),
+        ]
+    )
+    assert rc == 0
+    rep_ens = json.loads((ens_out / "REPORT_gofer_ensemble.json").read_text(encoding="utf-8"))
+    assert rep_ens["test_evaluated"] is False
+    assert set(rep_ens["inference_only_controls"]["single_view"]["modes"].keys()) == {
+        "none",
+        "constant",
+        "shuffled",
+    }

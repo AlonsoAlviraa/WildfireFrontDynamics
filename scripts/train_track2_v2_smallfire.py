@@ -148,7 +148,9 @@ def evaluate_smallfire_tiled128(
         x_tiles = batch_tiles.to(device, non_blocking=True)
         if ch_in == 23:
             if means_t is None or stds_t is None:
-                raise ValueError("means and stds are required when evaluating raw 23-channel scenes")
+                raise ValueError(
+                    "means and stds are required when evaluating raw 23-channel scenes"
+                )
             x_43 = expand_wsts_23_to_43_torch(x_tiles, means_t, stds_t)
         else:
             x_43 = x_tiles
@@ -186,7 +188,12 @@ def evaluate_smallfire_tiled128(
             )
             _, _, ch, height, width = inputs.shape
             scene_stride = max(1, (int(height) * int(width)) // per_sample_budget)
-            if float(tile_overlap) > 0.0 or len(models) > 1 or height < tile_size or width < tile_size:
+            if (
+                float(tile_overlap) > 0.0
+                or len(models) > 1
+                or height < tile_size
+                or width < tile_size
+            ):
                 scene_logits = evaluate_model_tiled_hann_overlap(
                     inputs,
                     lambda bt, _s=1337 + idx: _infer_tiles(bt, _s),
@@ -218,7 +225,11 @@ def evaluate_smallfire_tiled128(
                 for top, left, vh, vw, tile_logits_2d in tile_preds:
                     tile_logits = tile_logits_2d.ravel()
                     probs = 1.0 / (1.0 + np.exp(-np.clip(tile_logits, -40.0, 40.0)))
-                    t_np = (labels[0, top : top + vh, left : left + vw].numpy() > 0.5).astype(np.uint8).ravel()
+                    t_np = (
+                        (labels[0, top : top + vh, left : left + vw].numpy() > 0.5)
+                        .astype(np.uint8)
+                        .ravel()
+                    )
                     acc.add(event_id, probs, t_np)
                     sc_l.append(tile_logits[::scene_stride].astype(np.float32))
                     sc_t.append(t_np[::scene_stride].astype(np.float32))
@@ -301,7 +312,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     num_w = (
         0
         if (os.name == "nt" or args.synthetic_smoke)
-        else (0 if (args.num_workers < 0 and use_mmap) else (2 if args.num_workers < 0 else max(0, int(args.num_workers))))
+        else (
+            0
+            if (args.num_workers < 0 and use_mmap)
+            else (2 if args.num_workers < 0 else max(0, int(args.num_workers)))
+        )
     )
     means: np.ndarray | None = None
     stds: np.ndarray | None = None
@@ -347,7 +362,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     pin_mem = device.type == "cuda"
     train_loader = _make_train_loader(
-        train_ds, batch_size=args.batch_size, pool_fires=8, seed=args.seed, pin_memory=pin_mem, num_workers=num_w
+        train_ds,
+        batch_size=args.batch_size,
+        pool_fires=8,
+        seed=args.seed,
+        pin_memory=pin_mem,
+        num_workers=num_w,
     )
     val_num_w = 1 if (os.name != "nt" and not args.synthetic_smoke and num_w > 0) else 0
     val_loader = DataLoader(
@@ -389,7 +409,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 bb_i = str(ckpt_meta["backbone"])
             else:
                 low_p = ckpt_p.as_posix().lower()
-                bb_i = next((cand_b for cand_b in known_backbones if cand_b in low_p), args.backbone)
+                bb_i = next(
+                    (cand_b for cand_b in known_backbones if cand_b in low_p), args.backbone
+                )
 
             sub_i = str(ckpt_meta.get("feature_subset", args.feature_subset))
             has_phys_attn = bool(
@@ -401,7 +423,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             has_adv = bool(
                 ckpt_meta.get(
                     "use_advection",
-                    "fire_stem.0.weight" in state_d and int(state_d["fire_stem.0.weight"].shape[1]) == 5,
+                    "fire_stem.0.weight" in state_d
+                    and int(state_d["fire_stem.0.weight"].shape[1]) == 5,
                 )
             )
             has_rel = bool(
@@ -507,14 +530,25 @@ def main(argv: Sequence[str] | None = None) -> int:
     ema = ModelEMA(model, decay=float(args.ema_decay))
     enc_mult = float(args.encoder_lr_mult) if model.pretrained_loaded else 1.0
     if abs(enc_mult - 1.0) > 1e-6:
-        enc_params = [p for n, p in model.named_parameters() if p.requires_grad and n.startswith("encoder.")]
-        other_params = [p for n, p in model.named_parameters() if p.requires_grad and not n.startswith("encoder.")]
+        enc_params = [
+            p for n, p in model.named_parameters() if p.requires_grad and n.startswith("encoder.")
+        ]
+        other_params = [
+            p
+            for n, p in model.named_parameters()
+            if p.requires_grad and not n.startswith("encoder.")
+        ]
         optimizer = torch.optim.AdamW(
-            [{"params": enc_params, "lr": args.lr * enc_mult}, {"params": other_params, "lr": args.lr}],
+            [
+                {"params": enc_params, "lr": args.lr * enc_mult},
+                {"params": other_params, "lr": args.lr},
+            ],
             weight_decay=args.weight_decay,
         )
     else:
-        optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        optimizer = torch.optim.AdamW(
+            model.parameters(), lr=args.lr, weight_decay=args.weight_decay
+        )
 
     total_steps = max(1, args.epochs * len(train_loader))
     warmup_steps = min(total_steps - 1, max(0, int(args.warmup_epochs) * len(train_loader)))
@@ -549,8 +583,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 batch[2].to(device, non_blocking=True)
                 if len(batch) >= 3
                 else torch.from_numpy(
-                    np.stack([_binary_tsdf(yb[i, 0].detach().cpu().numpy() > 0.5) for i in range(yb.shape[0])], axis=0)
-                ).unsqueeze(1).to(device)
+                    np.stack(
+                        [
+                            _binary_tsdf(yb[i, 0].detach().cpu().numpy() > 0.5)
+                            for i in range(yb.shape[0])
+                        ],
+                        axis=0,
+                    )
+                )
+                .unsqueeze(1)
+                .to(device)
             )
             if xb.shape[2] == 23:
                 assert means_t is not None and stds_t is not None
@@ -558,15 +600,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if isinstance(train_ds, WSTSHDF5Dataset) and train_ds.augment_d4:
                     ops = gpu_rng.integers(0, 8, size=xb.shape[0])
                     xb = torch.stack(
-                        [transform_sincos_channels_d4(xb[i : i + 1], WSTS_VECTOR_CHANNEL_PAIRS, int(ops[i]))[0] if int(ops[i]) else xb[i] for i in range(xb.shape[0])],
+                        [
+                            transform_sincos_channels_d4(
+                                xb[i : i + 1], WSTS_VECTOR_CHANNEL_PAIRS, int(ops[i])
+                            )[0]
+                            if int(ops[i])
+                            else xb[i]
+                            for i in range(xb.shape[0])
+                        ],
                         dim=0,
                     )
                     yb = torch.stack(
-                        [transform_sincos_channels_d4(yb[i : i + 1], (), int(ops[i]))[0] if int(ops[i]) else yb[i] for i in range(yb.shape[0])],
+                        [
+                            transform_sincos_channels_d4(yb[i : i + 1], (), int(ops[i]))[0]
+                            if int(ops[i])
+                            else yb[i]
+                            for i in range(yb.shape[0])
+                        ],
                         dim=0,
                     )
                     tsdf_tgt = torch.stack(
-                        [transform_sincos_channels_d4(tsdf_tgt[i : i + 1], (), int(ops[i]))[0] if int(ops[i]) else tsdf_tgt[i] for i in range(tsdf_tgt.shape[0])],
+                        [
+                            transform_sincos_channels_d4(tsdf_tgt[i : i + 1], (), int(ops[i]))[0]
+                            if int(ops[i])
+                            else tsdf_tgt[i]
+                            for i in range(tsdf_tgt.shape[0])
+                        ],
                         dim=0,
                     )
             obs_43 = xb
@@ -574,7 +633,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                out = model(xb_in, rollout_steps=1, return_aux=True, control_seed=args.seed + epoch * 1000 + b_idx)
+                out = model(
+                    xb_in,
+                    rollout_steps=1,
+                    return_aux=True,
+                    control_seed=args.seed + epoch * 1000 + b_idx,
+                )
                 assert isinstance(out, dict)
                 loss = criterion(
                     out["logits"],
@@ -599,6 +663,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             if not torch.isfinite(grad_norm):
                 optimizer.zero_grad(set_to_none=True)
+                scaler.update()
                 consecutive_nonfinite += 1
                 print(
                     f"[Track2 v2 Warn] Non-finite grad_norm={grad_norm} at ep={epoch} batch={b_idx} "
@@ -627,8 +692,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if n_b == 0 or not torch.isfinite(loss_acc):
             raise FloatingPointError(f"Non-finite Track 2 v2 epoch loss at epoch {epoch}")
         mean_loss = float(loss_acc.item()) / max(1, n_b)
-        do_eval = (epoch == args.epochs) or (epoch >= int(args.eval_start) and epoch % max(1, int(args.eval_every)) == 0)
-        row: dict[str, Any] = {"epoch": epoch, "train_loss": mean_loss, "elapsed_sec": round(time.perf_counter() - t0, 2)}
+        do_eval = (epoch == args.epochs) or (
+            epoch >= int(args.eval_start) and epoch % max(1, int(args.eval_every)) == 0
+        )
+        row: dict[str, Any] = {
+            "epoch": epoch,
+            "train_loss": mean_loss,
+            "elapsed_sec": round(time.perf_counter() - t0, 2),
+        }
         if do_eval:
             raw_rep = evaluate_smallfire_tiled128(
                 model,
@@ -658,7 +729,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 finally:
                     model.load_state_dict(saved_state)
-                if float(ema_rep["micro_average_precision"]) >= float(raw_rep["micro_average_precision"]):
+                if float(ema_rep["micro_average_precision"]) >= float(
+                    raw_rep["micro_average_precision"]
+                ):
                     chosen_rep = ema_rep
                     chosen_src = "ema"
             ap = float(chosen_rep["micro_average_precision"])
@@ -688,7 +761,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     args.out_dir / f"best_{args.backbone}.pt",
                 )
         history.append(row)
-        print(f"[Track2 v2 val={val_year} {args.backbone}/{args.control_mode}] ep={epoch}/{args.epochs} loss={mean_loss:.4f} val_ap={row.get('val_micro_ap')}", flush=True)
+        print(
+            f"[Track2 v2 val={val_year} {args.backbone}/{args.control_mode}] ep={epoch}/{args.epochs} loss={mean_loss:.4f} val_ap={row.get('val_micro_ap')}",
+            flush=True,
+        )
 
     assert best_rep is not None
     report = {

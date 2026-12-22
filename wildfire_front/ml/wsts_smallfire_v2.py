@@ -71,12 +71,12 @@ def observable_fire_size_weights(
     normalize: bool = True,
 ) -> torch.Tensor:
     """Compute inverse-sqrt small-fire weights from pre-step ch 39 counts, pinning empty tiles."""
-    obs_px = observable_fire_size_pixels(
-        observations, active_fire_channel=active_fire_channel
-    )
+    obs_px = observable_fire_size_pixels(observations, active_fire_channel=active_fire_channel)
     raw = torch.sqrt(float(pivot_pixels) / torch.clamp(obs_px, min=16.0))
     weights = torch.clamp(raw, min=float(min_weight), max=float(max_weight))
-    weights = torch.where(obs_px <= 0.5, torch.full_like(weights, float(empty_tile_weight)), weights)
+    weights = torch.where(
+        obs_px <= 0.5, torch.full_like(weights, float(empty_tile_weight)), weights
+    )
     if normalize and weights.numel() > 0:
         weights = weights / weights.mean().clamp_min(1e-6)
     return weights
@@ -105,7 +105,9 @@ class SmallFireAwareLoss(nn.Module):
     ) -> None:
         super().__init__()
         if loss_mode not in {"focal_tversky", "bce_tsdf"}:
-            raise ValueError(f"Unsupported loss_mode={loss_mode!r}; expected 'focal_tversky' or 'bce_tsdf'")
+            raise ValueError(
+                f"Unsupported loss_mode={loss_mode!r}; expected 'focal_tversky' or 'bce_tsdf'"
+            )
         self.loss_mode = str(loss_mode)
         self.bce_pos_weight = float(bce_pos_weight)
         self.focal_alpha = float(focal_alpha)
@@ -142,9 +144,13 @@ class SmallFireAwareLoss(nn.Module):
                     max_weight=self.max_sample_weight,
                 ).to(device=logits.device)
             else:
-                sample_weights = torch.ones((logits.shape[0],), device=logits.device, dtype=torch.float32)
+                sample_weights = torch.ones(
+                    (logits.shape[0],), device=logits.device, dtype=torch.float32
+                )
         else:
-            sample_weights = sample_weights.to(device=logits.device, dtype=torch.float32).reshape(-1)
+            sample_weights = sample_weights.to(device=logits.device, dtype=torch.float32).reshape(
+                -1
+            )
 
         with torch.amp.autocast(logits.device.type, enabled=False):
             lg_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
@@ -164,7 +170,9 @@ class SmallFireAwareLoss(nn.Module):
                 bce = functional.binary_cross_entropy_with_logits(lg_f, tgt_f, reduction="none")
                 pt = prob * tgt_f + (1.0 - prob) * (1.0 - tgt_f)
                 alpha_t = torch.where(tgt_f > 0.5, self.focal_alpha, 1.0 - self.focal_alpha)
-                focal_per = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(self.focal_gamma) * bce).mean(dim=(-2, -1))
+                focal_per = (alpha_t * (1.0 - pt).clamp_min(1e-6).pow(self.focal_gamma) * bce).mean(
+                    dim=(-2, -1)
+                )
                 total = (w_norm * focal_per).sum()
 
                 if self.tversky_weight > 0.0:
@@ -172,18 +180,24 @@ class SmallFireAwareLoss(nn.Module):
                     fp = (prob * (1.0 - tgt_f)).sum(dim=(-2, -1))
                     fn = ((1.0 - prob) * tgt_f).sum(dim=(-2, -1))
                     tv = (tp + 1.0) / (tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1.0)
-                    total = total + self.tversky_weight * ((w_norm * has_pos * (1.0 - tv)).sum() / pos_w_sum)
+                    total = total + self.tversky_weight * (
+                        (w_norm * has_pos * (1.0 - tv)).sum() / pos_w_sum
+                    )
 
             if self.soft_dice_weight > 0.0:
                 tp_d = (prob * tgt_f).sum(dim=(-2, -1))
                 den_d = (prob + tgt_f).sum(dim=(-2, -1))
                 dice = (2.0 * tp_d + 1.0) / (den_d + 1.0)
-                total = total + self.soft_dice_weight * ((w_norm * has_pos * (1.0 - dice)).sum() / pos_w_sum)
+                total = total + self.soft_dice_weight * (
+                    (w_norm * has_pos * (1.0 - dice)).sum() / pos_w_sum
+                )
 
             if tsdf_pred is not None and tsdf_target is not None and self.tsdf_weight > 0.0:
                 p_tsdf = tsdf_pred[:, 0].float() if tsdf_pred.ndim == 4 else tsdf_pred.float()
                 t_tsdf = tsdf_target[:, 0].float() if tsdf_target.ndim == 4 else tsdf_target.float()
-                sl1_per = functional.smooth_l1_loss(p_tsdf, t_tsdf, reduction="none").mean(dim=(-2, -1))
+                sl1_per = functional.smooth_l1_loss(p_tsdf, t_tsdf, reduction="none").mean(
+                    dim=(-2, -1)
+                )
                 total = total + self.tsdf_weight * (w_norm * sl1_per).sum()
         return total
 
@@ -242,7 +256,10 @@ def fit_observable_size_stratified_oof_calibration(
 
     buckets = [observable_size_bucket(px) for px in sample_obs_fire_pixels]
     logits_flat = [np.asarray(lg, dtype=np.float64).reshape(-1) for lg in sample_logits]
-    targets_flat = [(np.asarray(t, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64) for t in sample_targets]
+    targets_flat = [
+        (np.asarray(t, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64)
+        for t in sample_targets
+    ]
     sizes = np.array([int(x.size) for x in logits_flat], dtype=np.int64)
     unique_events = sorted({str(e) for e in sample_event_ids})
 
@@ -286,7 +303,9 @@ def fit_observable_size_stratified_oof_calibration(
                 oof_preds[i] = p >= tau_val
     else:
         global_cal = calibrate_temperature_and_area_threshold(
-            np.concatenate(logits_flat), np.concatenate(targets_flat), area_ratio_bounds=area_ratio_bounds
+            np.concatenate(logits_flat),
+            np.concatenate(targets_flat),
+            area_ratio_bounds=area_ratio_bounds,
         )
         t_val = max(1e-3, float(global_cal["temperature"]))
         tau_val = float(global_cal["threshold"])
@@ -316,7 +335,13 @@ def fit_observable_size_stratified_oof_calibration(
         b_idx = [i for i, bk in enumerate(oof_buckets_used) if bk == b_name]
         if not b_idx:
             full_bucket_params[b_name] = full_global
-            per_bucket_oof[b_name] = {"samples": 0, "positive_pixels": 0, "oof_f1": 0.0, "oof_iou": 0.0, "oof_brier": 0.0}
+            per_bucket_oof[b_name] = {
+                "samples": 0,
+                "positive_pixels": 0,
+                "oof_f1": 0.0,
+                "oof_iou": 0.0,
+                "oof_brier": 0.0,
+            }
             continue
         bp = np.concatenate([oof_probs[i] for i in b_idx])
         bpr = np.concatenate([oof_preds[i] for i in b_idx])
@@ -343,7 +368,9 @@ def fit_observable_size_stratified_oof_calibration(
         "schema": "wfd_wsts_obs_size_oof_cal_v1",
         "stratification_source": "observable_prestep_ch39",
         "unique_events": len(unique_events),
-        "n_folds_used": max(1, min(int(n_folds), len(unique_events))) if len(unique_events) >= 2 else 1,
+        "n_folds_used": max(1, min(int(n_folds), len(unique_events)))
+        if len(unique_events) >= 2
+        else 1,
         "oof_f1": float(oof_f1),
         "oof_iou": float(oof_iou),
         "oof_brier": float(oof_brier),
@@ -387,14 +414,24 @@ def evaluate_model_tiled_hann_overlap(
     ts = int(tile_size)
     pad_h = max(0, ts - height)
     pad_w = max(0, ts - width)
-    work = functional.pad(scene[0], (0, pad_w, 0, pad_h), value=float(pad_value)) if (pad_h or pad_w) else scene[0]
+    work = (
+        functional.pad(scene[0], (0, pad_w, 0, pad_h), value=float(pad_value))
+        if (pad_h or pad_w)
+        else scene[0]
+    )
     _, _, h_work, w_work = work.shape
 
-    stride = ts if float(tile_overlap) <= 0.0 else max(1, int(round(ts * (1.0 - float(tile_overlap)))))
+    stride = (
+        ts if float(tile_overlap) <= 0.0 else max(1, int(round(ts * (1.0 - float(tile_overlap)))))
+    )
     y_starts = _tile_starts(h_work, ts, stride)
     x_starts = _tile_starts(w_work, ts, stride)
     coords = [(top, left) for top in y_starts for left in x_starts]
-    win_2d = make_hann_window_2d(ts) if float(tile_overlap) > 0.0 else np.ones((ts, ts), dtype=np.float32)
+    win_2d = (
+        make_hann_window_2d(ts)
+        if float(tile_overlap) > 0.0
+        else np.ones((ts, ts), dtype=np.float32)
+    )
 
     accum = np.zeros((h_work, w_work), dtype=np.float64)
     wsum = np.zeros((h_work, w_work), dtype=np.float64)
@@ -406,7 +443,9 @@ def evaluate_model_tiled_hann_overlap(
         ).contiguous()
         tile_logits = infer_tiles_fn(batch_t)
         for loc_i, (top, left) in enumerate(chunk):
-            accum[top : top + ts, left : left + ts] += tile_logits[loc_i].astype(np.float64) * win_2d
+            accum[top : top + ts, left : left + ts] += (
+                tile_logits[loc_i].astype(np.float64) * win_2d
+            )
             wsum[top : top + ts, left : left + ts] += win_2d
     stitched = accum / np.maximum(wsum, 1e-6)
     return stitched[:height, :width].astype(np.float32)
@@ -421,7 +460,12 @@ def fit_affine_platt_and_sm_ef1(
 ) -> dict[str, Any]:
     """Fit VAL-only 2-param affine Platt (a, b) + EMQM & SM-EF1 thresholds (no TEST leakage)."""
     logits = np.concatenate([np.asarray(x, dtype=np.float64).reshape(-1) for x in sample_logits])
-    targets = np.concatenate([(np.asarray(y, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64) for y in sample_targets])
+    targets = np.concatenate(
+        [
+            (np.asarray(y, dtype=np.float64).reshape(-1) > 0.5).astype(np.float64)
+            for y in sample_targets
+        ]
+    )
     if logits.size == 0 or targets.sum() == 0:
         return {
             "schema": "wfd_wsts_affine_platt_sm_ef1_v1",
@@ -448,7 +492,9 @@ def fit_affine_platt_and_sm_ef1(
         loss = np.maximum(z, 0.0) - z * targets + np.log1p(np.exp(-np.abs(z)))
         return float(loss.mean() + float(l2_reg) * ((a - 1.0) ** 2 + b * b))
 
-    res = minimize(nll_ab, np.array([1.0, 0.0]), bounds=[(0.1, 10.0), (-12.0, 12.0)], method="L-BFGS-B")
+    res = minimize(
+        nll_ab, np.array([1.0, 0.0]), bounds=[(0.1, 10.0), (-12.0, 12.0)], method="L-BFGS-B"
+    )
     a_star, b_star = float(res.x[0]), float(res.x[1])
     p_cal = 1.0 / (1.0 + np.exp(-np.clip(a_star * logits + b_star, -40.0, 40.0)))
 
@@ -477,7 +523,9 @@ def fit_affine_platt_and_sm_ef1(
                 np.linspace(0.05, 0.90, 86),
                 np.quantile(
                     p_cal,
-                    np.clip(1.0 - (pos_tot / logits.size) * np.linspace(0.7, 1.3, 21), 1e-4, 1.0 - 1e-4),
+                    np.clip(
+                        1.0 - (pos_tot / logits.size) * np.linspace(0.7, 1.3, 21), 1e-4, 1.0 - 1e-4
+                    ),
                 ),
             )
         )
@@ -553,12 +601,172 @@ def fit_affine_platt_and_sm_ef1(
     }
 
 
+def apply_size_stratified_affine_platt(
+    sample_logits: Sequence[np.ndarray],
+    sample_obs_fire_pixels: Sequence[float],
+    cal_params: dict[str, Any],
+    *,
+    threshold_key: str = "tau_sm_ef1",
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """Apply pre-fitted observable pre-step ch39 size-stratified Affine Platt & threshold."""
+    if len(sample_logits) != len(sample_obs_fire_pixels):
+        raise ValueError("sample_logits and sample_obs_fire_pixels must have equal length")
+    global_cal = cal_params["global"]
+    buckets_cal = cal_params.get("buckets", {})
+    probs_out: list[np.ndarray] = []
+    preds_out: list[np.ndarray] = []
+    for lg_i, obs_px in zip(sample_logits, sample_obs_fire_pixels, strict=True):
+        b_name = observable_size_bucket(float(obs_px))
+        cfg = buckets_cal.get(b_name, global_cal)
+        a_v = float(cfg["scale_a"])
+        b_v = float(cfg["bias_b"])
+        tau_v = float(cfg.get(threshold_key, cfg.get("tau_sm_ef1", 0.5)))
+        lg_arr = np.asarray(lg_i, dtype=np.float64)
+        p_arr = 1.0 / (1.0 + np.exp(-np.clip(a_v * lg_arr + b_v, -40.0, 40.0)))
+        probs_out.append(p_arr)
+        preds_out.append(p_arr >= tau_v)
+    return probs_out, preds_out
+
+
+def fit_size_stratified_affine_platt_sm_ef1(
+    sample_logits: Sequence[np.ndarray],
+    sample_targets: Sequence[np.ndarray],
+    sample_obs_fire_pixels: Sequence[float],
+    sample_event_ids: Sequence[str],
+    *,
+    min_bucket_pos_pixels: int = 200,
+    shrinkage_prior_pos: float = 500.0,
+    l2_reg: float = 1e-4,
+) -> dict[str, Any]:
+    """Fit VAL-only size-stratified Affine Platt (a_b, b_b, tau_b) strictly on observable ch39 buckets."""
+    n = len(sample_logits)
+    if not (len(sample_targets) == len(sample_obs_fire_pixels) == len(sample_event_ids) == n):
+        raise ValueError("All sample sequences must have equal length")
+    global_cal = fit_affine_platt_and_sm_ef1(
+        sample_logits, sample_targets, sample_event_ids, l2_reg=l2_reg
+    )
+    if n == 0:
+        buckets_empty = {
+            b_name: {
+                "scale_a": float(global_cal["scale_a"]),
+                "bias_b": float(global_cal["bias_b"]),
+                "tau_emqm": float(global_cal["tau_emqm"]),
+                "tau_sm_ef1": float(global_cal["tau_sm_ef1"]),
+                "positive_pixels": 0,
+                "samples": 0,
+                "shrinkage_weight": 0.0,
+                "used_fallback": True,
+            }
+            for b_name in SIZE_BUCKET_NAMES
+        }
+        return {
+            "schema": "wfd_wsts_size_stratified_affine_platt_v1",
+            "stratification_source": "observable_prestep_ch39",
+            "global": global_cal,
+            "buckets": buckets_empty,
+            "val_area_ratio_sm_ef1": 1.0,
+            "val_area_ratio_emqm": 1.0,
+            "val_macro_f1_sm_ef1": 0.0,
+            "val_micro_f1_sm_ef1": 0.0,
+            "val_ece_platt": 0.0,
+        }
+
+    buckets = [observable_size_bucket(float(px)) for px in sample_obs_fire_pixels]
+    targets_flat = [(np.asarray(t, dtype=np.float64).reshape(-1) > 0.5) for t in sample_targets]
+    bucket_params: dict[str, dict[str, Any]] = {}
+    prior_p = max(0.0, float(shrinkage_prior_pos))
+    for b_name in SIZE_BUCKET_NAMES:
+        b_idx = [i for i, bk in enumerate(buckets) if bk == b_name]
+        pos_b = int(sum(int(targets_flat[i].sum()) for i in b_idx))
+        if not b_idx or pos_b < int(min_bucket_pos_pixels):
+            bucket_params[b_name] = {
+                "scale_a": float(global_cal["scale_a"]),
+                "bias_b": float(global_cal["bias_b"]),
+                "tau_emqm": float(global_cal["tau_emqm"]),
+                "tau_sm_ef1": float(global_cal["tau_sm_ef1"]),
+                "positive_pixels": pos_b,
+                "samples": len(b_idx),
+                "shrinkage_weight": 0.0,
+                "used_fallback": True,
+            }
+            continue
+        b_cal = fit_affine_platt_and_sm_ef1(
+            [sample_logits[i] for i in b_idx],
+            [sample_targets[i] for i in b_idx],
+            [sample_event_ids[i] for i in b_idx],
+            l2_reg=l2_reg,
+        )
+        w = float(pos_b / (pos_b + prior_p)) if prior_p > 0.0 else 1.0
+        bucket_params[b_name] = {
+            "scale_a": float(w * b_cal["scale_a"] + (1.0 - w) * global_cal["scale_a"]),
+            "bias_b": float(w * b_cal["bias_b"] + (1.0 - w) * global_cal["bias_b"]),
+            "tau_emqm": float(w * b_cal["tau_emqm"] + (1.0 - w) * global_cal["tau_emqm"]),
+            "tau_sm_ef1": float(w * b_cal["tau_sm_ef1"] + (1.0 - w) * global_cal["tau_sm_ef1"]),
+            "positive_pixels": pos_b,
+            "samples": len(b_idx),
+            "shrinkage_weight": w,
+            "used_fallback": False,
+        }
+
+    cal_bundle: dict[str, Any] = {
+        "schema": "wfd_wsts_size_stratified_affine_platt_v1",
+        "stratification_source": "observable_prestep_ch39",
+        "global": global_cal,
+        "buckets": bucket_params,
+    }
+    probs_sm, preds_sm = apply_size_stratified_affine_platt(
+        [np.asarray(x, dtype=np.float64).reshape(-1) for x in sample_logits],
+        sample_obs_fire_pixels,
+        cal_bundle,
+        threshold_key="tau_sm_ef1",
+    )
+    _, preds_emqm = apply_size_stratified_affine_platt(
+        [np.asarray(x, dtype=np.float64).reshape(-1) for x in sample_logits],
+        sample_obs_fire_pixels,
+        cal_bundle,
+        threshold_key="tau_emqm",
+    )
+    all_t = np.concatenate(targets_flat)
+    all_p = np.concatenate(probs_sm)
+    all_pr_sm = np.concatenate(preds_sm)
+    all_pr_emqm = np.concatenate(preds_emqm)
+    pos_tot = float(all_t.sum())
+    tp_sm = float(np.logical_and(all_pr_sm, all_t).sum())
+    pred_sm_area = float(all_pr_sm.sum())
+    micro_f1_sm = (2.0 * tp_sm) / max(1.0, pred_sm_area + pos_tot) if pos_tot > 0 else 0.0
+    ev_preds: dict[str, list[np.ndarray]] = {}
+    ev_tgts: dict[str, list[np.ndarray]] = {}
+    for pr_i, tg_i, ev_i in zip(preds_sm, targets_flat, sample_event_ids, strict=True):
+        ek = str(ev_i)
+        ev_preds.setdefault(ek, []).append(pr_i)
+        ev_tgts.setdefault(ek, []).append(tg_i)
+    ev_f1s = []
+    for ek in sorted(ev_preds):
+        ep_t = np.concatenate(ev_tgts[ek])
+        if not ep_t.any():
+            continue
+        ep_p = np.concatenate(ev_preds[ek])
+        tp_e = float(np.logical_and(ep_p, ep_t).sum())
+        ev_f1s.append((2.0 * tp_e) / max(1.0, float(ep_p.sum()) + float(ep_t.sum())))
+
+    cal_bundle["val_area_ratio_sm_ef1"] = pred_sm_area / max(1.0, pos_tot) if pos_tot > 0 else 1.0
+    cal_bundle["val_area_ratio_emqm"] = (
+        float(all_pr_emqm.sum()) / max(1.0, pos_tot) if pos_tot > 0 else 1.0
+    )
+    cal_bundle["val_macro_f1_sm_ef1"] = float(np.mean(ev_f1s)) if ev_f1s else micro_f1_sm
+    cal_bundle["val_micro_f1_sm_ef1"] = float(micro_f1_sm)
+    cal_bundle["val_ece_platt"] = _binary_ece(all_p, all_t.astype(np.float64))
+    return cal_bundle
+
+
 __all__ = [
     "SIZE_BUCKET_NAMES",
     "SmallFireAwareLoss",
+    "apply_size_stratified_affine_platt",
     "evaluate_model_tiled_hann_overlap",
     "fit_affine_platt_and_sm_ef1",
     "fit_observable_size_stratified_oof_calibration",
+    "fit_size_stratified_affine_platt_sm_ef1",
     "make_hann_window_2d",
     "observable_fire_size_pixels",
     "observable_fire_size_weights",

@@ -337,3 +337,24 @@ Supersedes raw unaligned-mask `ITER1` (`911k` vs `969k` px) by evaluating teache
 ### European Open Datasets (`Zenodo 18200075` & `21978709`) & Gate 2A/2B (`outputs/gate2/pt_medeu_dedup_v1.json`)
 - Staged `FireSpread_MedEU` (`103` fires `2017–2023`, `0` in `2024`) + `ZAFM-DW 2026` (`10 m` Scott & Burgan 40 with `Gate 2A` `>=7d` pre-ignition masking) -> **`154` dev records deduplicated into `145` unique clusters (`0` sealed `>=2024`)**. Retired `GO_TRANSFER_LOFO`.
 
+---
+
+## 2026-12-22 Official 12/12 `E2-Fast` SOTA Closure (`0.491540` AP), `ITER8`/`ITER9` & Workbench Red-Team Synthesis
+
+### Track 2 Official 12-Fold `E2-Fast` Complete (`12/12`, `beats_sota_0478=true`)
+Artifacts: `outputs/track2_12fold_e2/CAMPAIGN_12FOLD_E2_SUMMARY.json` and `outputs/track2_12fold_e2/fold_{00..11}/ensemble/FOLD_{00..11}_E2_ENSEMBLE_TEST_REPORT.json` (`12/12` `test_evaluated=true`, `missing_folds=[]`, all 3 frozen `E1` SHA-256 files untouched). Full table in [`docs/BENCHMARKS.md`](BENCHMARKS.md).
+- **Mean Test AP:** **`0.491540`** (`std=0.101081`) vs. frozen `E1` `0.475542` (**`+0.015998` AP**, **`12/12` folds beat `E1`**) and vs. published 12-fold LOYO ceiling `0.478` (**`+0.013540` AP**).
+- **Per-test-year mean AP:** `2018=0.500890` (`+0.015174`), **`2019=0.342598` (`+0.024722`, `F03 +0.028571`!)**, `2020=0.510041` (`+0.016249`), `2021=0.612633` (`+0.007849`).
+- **F1 / IoU / AR:** `GlobalPlatt F1=0.513016`, `IoU=0.347403`, `mean AR=1.105051` (`5/12` in `[0.85, 1.15]`); `SizePlatt F1=0.511542`, `IoU=0.345919`, `mean AR=1.130547` (`5/12` in `[0.85, 1.15]`).
+
+### Track 3 `ITER9` Leak-Free `FCER+DUDES` & Nested Event-Level CRC (`Colab T4`, `test_evaluated=false`)
+Fixes `y_arr[i].any()` leakage in `has_band` and replaces card-level CRC with strictly nested event-grouped CRC (`n_ev=64.0`) in [`wildfire_front/ml/fcer_dudes.py`](../wildfire_front/ml/fcer_dudes.py). Supersedes legacy `ITER8` card metrics:
+- `rich48_hybrid_s42`: `Brier=0.060594` (Teacher `0.062091`), **`AUROC=0.853814`**, `ECE=0.013903`, `omega_r008_brier=0.048688`, `abstain@0.45=40.09%`, CRC `α=0.10` **`98.45%` accepted (`event_risk=0.042454<=0.10`)**.
+- `rich64_totent_s1337`: `Brier=0.060594`, `ECE=0.013681`, `AUROC=0.851730`, **`omega_r008_brier=0.047374`**, `omega_r008_ece=0.032332`, CRC `α=0.10` **`98.61%` accepted (`event_risk=0.043165<=0.10`)**.
+- `rich48_totent_s42`: `Brier=0.060979`, `AUROC=0.848751`, `omega_r008_brier=0.049027`, CRC `α=0.10` **`98.84%` accepted (`event_risk=0.043621<=0.10`)**.
+
+### Track 1 `ITER8` Receipts & `ITER9` Surgical Fixes (`2021`/`2024` Sealed)
+- `ITER8 PT-FireSprd` (`outputs/colab_cli/iter8_pt_iberia_sota/ITER8_PT_SUMMARY.json` & `_v2`): `pt_decoupled_selling_s2026 = 0.293904` (vs `gfs_learned_sweep = 0.296541`), `ens_3seed_v1_fixedcal = 0.282500` (`AR=1.471x`, `causal_pass=true`); `pt_hj_selling` killed (`0.220138`, `causal_pass=false`). Honest caveat: `ZAFM-DW 2026` has post-ignition vintage on `2015–2019` fires.
+- `ITER8 GOFER` (`outputs/colab_cli/iter8_gofer_sota/ITER8_GOFER_SUMMARY.json`): `gofer_rh_wgate_s2026 = 0.145737` (`beats_dormant6=true`), `ens_3seed = 0.141260` (trails `const=0.141846` by `-0.000586` due to `h1` `65–134` `zero_active` origins).
+- **Applied `ITER9` fixes (running live on Colab `wfd_iter9`):** detached `p_active` from pooled active Tversky, `covdrop=0.05`, `+0.0` vel pad, selective `cov_proj` z-norm, unified `hurdle_gate_sharpness`, `gaps[-1]`, and `PT_PHYSICS_CHANNELS 11..22`. Full Workbench mega-wave synthesis in [`docs/WORKBENCH_MEGA_WAVE_SYNTHESIS_2026-12-22.md`](WORKBENCH_MEGA_WAVE_SYNTHESIS_2026-12-22.md).
+

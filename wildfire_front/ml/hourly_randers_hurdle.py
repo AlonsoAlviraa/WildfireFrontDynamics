@@ -65,6 +65,7 @@ class RHNBNetSpec:
     weather_horizon_dim: int = 0
     physics_feature_channels: tuple[int, ...] = ()
     eikonal_solver_mode: str = "compass8"
+    hurdle_weather_residual_gate: bool = False
 
 
 def _rotate_vector_b1(vec: torch.Tensor, seed: int) -> torch.Tensor:
@@ -102,7 +103,9 @@ class RandersHurdleNBNet(nn.Module):
     def __init__(self, spec: RHNBNetSpec = RHNBNetSpec()) -> None:
         super().__init__()
         if not (0.0 <= float(spec.covariate_dropout) < 1.0):
-            raise ValueError(f"covariate_dropout must be in [0.0, 1.0), got {spec.covariate_dropout!r}")
+            raise ValueError(
+                f"covariate_dropout must be in [0.0, 1.0), got {spec.covariate_dropout!r}"
+            )
         self.spec = spec
         c = spec.base_channels
         self.stem = _ConvBlock(spec.in_channels + 2, c)  # + current_mask + candidate_mask
@@ -111,7 +114,9 @@ class RandersHurdleNBNet(nn.Module):
         self.slope_attn = DirectionalAttentionBias(c, radius=2, num_heads=4)
 
         self.enc2 = _ConvBlock(c, c * 2)
-        self.shearlet = ShearletSpectralResidualBlock(c * 2, num_orientations=8, shearlet_kernel_size=7)
+        self.shearlet = ShearletSpectralResidualBlock(
+            c * 2, num_orientations=8, shearlet_kernel_size=7
+        )
         self.bottleneck = _ConvBlock(c * 2, c * 4)
         self.bottleneck_drop = nn.Dropout2d(spec.bottleneck_dropout)
 
@@ -145,6 +150,19 @@ class RandersHurdleNBNet(nn.Module):
             nn.Dropout(spec.hurdle_dropout),
             nn.Linear(64, num_h),
         )
+        n_phys = len(
+            [i for i in spec.physics_feature_channels if 0 <= int(i) < int(spec.in_channels)]
+        )
+        if spec.hurdle_weather_residual_gate:
+            self.wh_gate: nn.Parameter | None = (
+                nn.Parameter(torch.tensor(0.15)) if spec.weather_horizon_dim > 0 else None
+            )
+            self.cov_gate_logits: nn.Parameter | None = (
+                nn.Parameter(torch.zeros(1, n_phys, 1, 1)) if n_phys > 0 else None
+            )
+        else:
+            self.wh_gate = None
+            self.cov_gate_logits = None
 
     def _apply_vector_control(
         self,
@@ -192,7 +210,10 @@ class RandersHurdleNBNet(nn.Module):
             w_xy, seed=seed, control_mode=control_mode, neutral_constant_ctrl=neutral_constant_ctrl
         )
         s_xy = self._apply_vector_control(
-            s_xy, seed=seed + 17, control_mode=control_mode, neutral_constant_ctrl=neutral_constant_ctrl
+            s_xy,
+            seed=seed + 17,
+            control_mode=control_mode,
+            neutral_constant_ctrl=neutral_constant_ctrl,
         )
         return w_xy, s_xy
 
@@ -244,7 +265,9 @@ class RandersHurdleNBNet(nn.Module):
         if n_h_in != len(self.spec.horizons):
             raise ValueError(f"Expected {len(self.spec.horizons)} horizons, got {n_h_in}")
 
-        eff_ctrl: ControlMode = self.spec.control_mode if control_mode_override is None else control_mode_override
+        eff_ctrl: ControlMode = (
+            self.spec.control_mode if control_mode_override is None else control_mode_override
+        )
         w_xy, s_xy = self._derive_dir_vectors(
             features,
             wind_xy,
@@ -290,6 +313,16 @@ class RandersHurdleNBNet(nn.Module):
             feat_in[:, phys_idx] = feat_in[:, phys_idx] * keep_sample * ch_keep
             w_xy = w_xy * keep_sample.to(dtype=w_xy.dtype)
             s_xy = s_xy * keep_sample.to(dtype=s_xy.dtype)
+
+        aux_reg = features.new_zeros(())
+        if self.cov_gate_logits is not None and phys_idx:
+            if feat_in is features:
+                feat_in = features.clone()
+            cov_gates = torch.sigmoid(self.cov_gate_logits).to(
+                dtype=feat_in.dtype, device=feat_in.device
+            )
+            feat_in[:, phys_idx] = feat_in[:, phys_idx] * cov_gates
+            aux_reg = aux_reg + 0.015 * cov_gates.float().mean().to(dtype=aux_reg.dtype)
 
         x_in = torch.cat((feat_in, current_mask, candidate_mask), dim=1)
         e1 = self.stem(x_in)
@@ -348,9 +381,13 @@ class RandersHurdleNBNet(nn.Module):
             if weather_horizon is None:
                 wh = torch.zeros((features.shape[0], exp_wh), device=b.device, dtype=b.dtype)
             else:
-                wh = weather_horizon.reshape(features.shape[0], -1).to(device=b.device, dtype=b.dtype)
+                wh = weather_horizon.reshape(features.shape[0], -1).to(
+                    device=b.device, dtype=b.dtype
+                )
                 if wh.shape[1] != exp_wh:
-                    raise ValueError(f"Expected weather_horizon flattened dim {exp_wh}, got {wh.shape[1]}")
+                    raise ValueError(
+                        f"Expected weather_horizon flattened dim {exp_wh}, got {wh.shape[1]}"
+                    )
             if eff_ctrl == "constant":
                 wh = apply_physics_control(
                     wh, "constant", seed=control_seed + 53, neutral_constant=neutral_constant_ctrl
@@ -362,6 +399,8 @@ class RandersHurdleNBNet(nn.Module):
                     wh = torch.zeros_like(wh)
             if keep_sample is not None:
                 wh = wh * keep_sample.view(features.shape[0], 1).to(dtype=wh.dtype)
+            if self.wh_gate is not None:
+                wh = wh * torch.tanh(self.wh_gate).to(dtype=wh.dtype, device=wh.device)
             hurdle_parts.append(wh)
         hurdle_logits = self.hurdle_mlp(torch.cat(hurdle_parts, dim=1))
         p_active = torch.sigmoid(hurdle_logits)
@@ -374,6 +413,7 @@ class RandersHurdleNBNet(nn.Module):
             "hurdle_logits": hurdle_logits,
             "p_active": p_active,
             "marginal_prob": marginal_prob,
+            "aux_reg": aux_reg,
         }
         out.update(pde_aux)
         return out
@@ -433,9 +473,9 @@ class HJNarrowBandNet(RandersHurdleNBNet):
         r_head, r_back, r_flank, ex, ey = self.huygens.projection(
             raw_params, burnable_fraction=burnable_fraction
         )
-        phi_0 = seed_mask_to_sdf(current_mask, dx=self.huygens.dx, band_iters=32, inner_band_iters=8).to(
-            dtype=r_head.dtype
-        )
+        phi_0 = seed_mask_to_sdf(
+            current_mask, dx=self.huygens.dx, band_iters=32, inner_band_iters=8
+        ).to(dtype=r_head.dtype)
         h_2d = horizons.reshape(raw_params.shape[0], -1)
         if h_2d.shape[1] != 1:
             return self.huygens(
@@ -445,7 +485,9 @@ class HJNarrowBandNet(RandersHurdleNBNet):
                 burnable_fraction=burnable_fraction,
             )["tsdf"], {"r_head": r_head, "r_back": r_back, "r_flank": r_flank}
 
-        tsdf_rows: list[torch.Tensor] = [torch.empty(0, device=raw_params.device)] * raw_params.shape[0]
+        tsdf_rows: list[torch.Tensor] = [
+            torch.empty(0, device=raw_params.device)
+        ] * raw_params.shape[0]
         dt_vals = [round(float(v), 5) for v in h_2d[:, 0].tolist()]
         groups: dict[float, list[int]] = {}
         for idx, dt_v in enumerate(dt_vals):
@@ -473,7 +515,9 @@ class HJNarrowBandNet(RandersHurdleNBNet):
         }
 
 
-def soft_lovasz_hinge(logits: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+def soft_lovasz_hinge(
+    logits: torch.Tensor, labels: torch.Tensor, mask: torch.Tensor
+) -> torch.Tensor:
     """Lovasz-hinge binary IoU surrogate on valid narrow-band pixels per batch slice."""
     flat_logits = logits[mask]
     flat_labels = labels[mask]
@@ -512,6 +556,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
         w_lovasz: float = 0.25,
         w_marginal_bce: float = 0.65,
         hurdle_pos_weight: float = 1.4,
+        w_upwind: float = 0.0,
     ) -> None:
         super().__init__()
         self.tversky_alpha = tversky_alpha
@@ -523,6 +568,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
         self.w_lovasz = w_lovasz
         self.w_marginal_bce = w_marginal_bce
         self.hurdle_pos_weight = float(hurdle_pos_weight)
+        self.w_upwind = float(w_upwind)
 
     def forward(
         self,
@@ -532,6 +578,8 @@ class DecoupledRandersHurdleLoss(nn.Module):
         *,
         target_tsdf: torch.Tensor | None = None,
         sample_weights: torch.Tensor | None = None,
+        wind_xy: torch.Tensor | None = None,
+        slope_xy: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute total loss and decoupled components."""
         cond_logits = outputs["cond_logits"]
@@ -600,17 +648,25 @@ class DecoupledRandersHurdleLoss(nn.Module):
             cond_prob,
             cond_prob.detach(),
         )
-        marginal = (p_active.unsqueeze(-1).unsqueeze(-1) * cond_for_marginal).clamp(1e-6, 1.0 - 1e-6)
+        marginal = (p_active.unsqueeze(-1).unsqueeze(-1) * cond_for_marginal).clamp(
+            1e-6, 1.0 - 1e-6
+        )
+        # Decouple p_active from pooled active Focal-Tversky so weak 1-5 px active fires
+        # never suffer gradient sign reversal pushing them toward dormant (dL/dh > 0).
+        marginal_act = (p_active.detach().unsqueeze(-1).unsqueeze(-1) * cond_for_marginal).clamp(
+            1e-6, 1.0 - 1e-6
+        )
         cand_bool = candidate_mask[:, 0] > 0.5
         with torch.amp.autocast(marginal.device.type, enabled=False):
             marg_f = marginal.float()
+            marg_act_f = marginal_act.float()
             tgt_f = target_pos.float()
             is_act_float = is_active.float()
             m_act_losses = []
             has_act_terms = []
             for h in range(num_h):
                 act_h = (is_active[:, h].unsqueeze(-1).unsqueeze(-1) & cand_bool).float()
-                m_h = marg_f[:, h]
+                m_h = marg_act_f[:, h]
                 t_h = tgt_f[:, h]
                 tp_h = (m_h * t_h * act_h).sum()
                 fp_h = (m_h * (1.0 - t_h) * act_h).sum()
@@ -628,12 +684,31 @@ class DecoupledRandersHurdleLoss(nn.Module):
             dorm_fp = (marg_f.pow(2.0) * dorm_f).sum() / dorm_f.sum().clamp_min(1.0)
             m_bce = m_act_loss + 0.5 * dorm_fp
 
+            b_vec = outputs.get("b_vec")
+            if self.w_upwind > 0.0 and b_vec is not None and wind_xy is not None:
+                b_f = b_vec.float()
+                w_f = wind_xy.float()
+                forcing = w_f if slope_xy is None else (w_f + 0.4 * slope_xy.float())
+                f_norm = torch.sqrt((forcing * forcing).sum(dim=1, keepdim=True) + 1e-6)
+                b_norm = torch.sqrt((b_f * b_f).sum(dim=1, keepdim=True) + 1e-6)
+                cos_align = ((-b_f * forcing).sum(dim=1, keepdim=True)) / (b_norm * f_norm + 1e-6)
+                active_any = (is_active.any(dim=1)).view(-1, 1, 1, 1).float()
+                has_force = (f_norm > 0.1).float() * candidate_mask.float() * active_any
+                upwind_loss = (
+                    functional.relu(0.15 - cos_align) * has_force
+                ).sum() / has_force.sum().clamp_min(1.0)
+            else:
+                upwind_loss = m_bce.new_zeros(())
+
+        aux_reg = outputs.get("aux_reg", cond_logits.new_zeros(()))
         total = (
             self.w_hurdle * hurdle_loss
             + self.w_tversky * tversky_loss
             + self.w_tsdf * tsdf_loss
             + self.w_lovasz * lovasz_loss
             + self.w_marginal_bce * m_bce
+            + self.w_upwind * upwind_loss
+            + aux_reg.to(dtype=cond_logits.dtype)
         )
         return {
             "total": total,
@@ -642,6 +717,7 @@ class DecoupledRandersHurdleLoss(nn.Module):
             "cond_tsdf": tsdf_loss,
             "cond_lovasz": lovasz_loss,
             "marginal_bce": m_bce,
+            "upwind_loss": upwind_loss,
         }
 
 

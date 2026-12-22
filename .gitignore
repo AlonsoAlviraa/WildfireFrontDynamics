@@ -220,3 +220,7 @@ data/external/rcda_net_full/upstream/
 /Caso_uso_02_IA_forestal_alerta_temprana.pdf
 /Presentacion_TFG_AlonsoAlviraBallano.pdf
 **/*RELLENADA*
+
+# ─── Local workbench dumps & scratch runners ─────────────────
+scratch/
+docs/workbench_sync_*/

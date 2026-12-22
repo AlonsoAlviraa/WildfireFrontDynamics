@@ -1,9 +1,9 @@
-# Verified Benchmarks & Experimental Receipts (December 15, 2026)
+# Verified Benchmarks & Experimental Receipts (December 22, 2026)
 
 This document consolidates the verified empirical results across all **WildfireFrontDynamics** research and operational tracks. Every number is traced directly to checked-in reports and frozen artifact hashes.
 
 > **Evaluation & Claim Boundaries**
-> - **Real GPU metrics** vs. **synthetic solver verification** vs. **pending live runs** are strictly separated.
+> - **Real GPU metrics** vs. **synthetic solver/calibration verification** vs. **pending live runs** are strictly separated.
 > - **Sealed holdouts untouched (`test_evaluated=false`):** `GOFER 2021`, `PT-FireSprd 2024`, `RCDA`, `ABoVE`, and `WSTS Fold-0 2021` during dev selection.
 > - **Frozen Track 2 `E1` contracts untouched:** SHA-256 checksums for [`config/wsts_frozen_12fold_recipe_v1.json`](../config/wsts_frozen_12fold_recipe_v1.json) (`3e488b3e...`), [`scripts/train_track2_wsts_utae_ar.py`](../scripts/train_track2_wsts_utae_ar.py) (`77bc80aa...`), and [`scripts/eval_track2_12fold_ensemble.py`](../scripts/eval_track2_12fold_ensemble.py) (`07811559...`).
 > - **Operational discipline:** `Ops ROS != ML IoU`; `GO_Q = partial`; `GO_MES+ = false`; `not tactical dispatch`.
@@ -12,7 +12,43 @@ This document consolidates the verified empirical results across all **WildfireF
 
 ## 1. Track 2 — Daily Spread (`WildfireSpreadTS` 43ch, Official 12-Fold LOYO)
 
-### 1.1 Frozen `E1` Ensemble (`12 / 12` Folds Complete)
+### 1.1 Official `E2-Fast` Ensemble (`12 / 12` Folds Complete — Beats `0.478` Published Ceiling!)
+
+`E2-Fast` (`config/wsts_e2_12fold_recipe_v1.json`) is a 2-member logit-mean ensemble (`convnext_tiny` + `resnet34d`, `bce_tsdf` loss, `tile_overlap` Hann blending, leak-free validation-fitted Platt calibration). Every single one of the **`12 / 12` official LOYO folds beats frozen `E1`** (`outputs/track2_12fold_e2/CAMPAIGN_12FOLD_E2_SUMMARY.json`, `num_completed = 12`, `missing_folds = []`, all `12/12` `test_evaluated = true`).
+
+| Metric (`CAMPAIGN_12FOLD_E2_SUMMARY.json`) | **`E2-Fast` (12-Fold Mean)** | Frozen `E1` (12-Fold Mean) | Delta (`E2 - E1`) | Published 12-Fold LOYO Bar |
+|---|---:|---:|---:|---|
+| **Pooled Micro Test AP** | **`0.491540`** (`std 0.101081`) | `0.475542` (`std 0.107141`) | **`+0.015998`** | **`beats_sota_0478 = true`** (`+0.013540` vs `0.478` Veg / `UTAE-AR`; `+0.016540` vs `0.475` All) |
+| **Test F1 (`GlobalPlatt` / `SizePlatt`)** | **`0.513016`** / `0.511542` | `0.504065` | **`+0.008951`** | — |
+| **Test IoU (`GlobalPlatt` / `SizePlatt`)** | **`0.347403`** / `0.345919` | `0.339997` | **`+0.007406`** | — |
+| **Area Ratio (`GlobalPlatt` / `SizePlatt`)** | `1.105051` / `1.130547` | `1.016372` | `+0.088679` | `5 / 12` folds inside `[0.85, 1.15]` (both GP & SP) |
+
+**Per-Test-Year Mean AP (`E2-Fast` vs. Frozen `E1`):**
+- **`2018` (`3` folds):** **`0.500890`** vs. `0.485716` (`+0.015174`)
+- **`2019` (`3` folds, hard drought/small-fire year):** **`0.342598`** vs. `0.317876` (**`+0.024722`**)
+- **`2020` (`3` folds):** **`0.510041`** vs. `0.493792` (`+0.016249`)
+- **`2021` (`3` folds):** **`0.612633`** vs. `0.604784` (`+0.007849`)
+
+#### Official `E2-Fast` vs. `E1` Fold-by-Fold Test Receipts (`Folds 0..11`)
+
+| Fold | Test Year | **`E2-Fast` AP** | `E1` AP | `Δ AP` | `E2` GP F1 | `E2` GP IoU | `E2` GP AR | `E2` SP F1 | `E2` SP IoU | `E2` SP AR | `E1` AR |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `0` | `2021` | **`0.610546`** | `0.604141` | `+0.006405` | `0.599336` | `0.427894` | `1.1299` | `0.591733` | `0.420185` | `1.2180` | `1.2106` |
+| `1` | `2020` | **`0.500612`** | `0.489586` | `+0.011026` | `0.526192` | `0.357029` | `0.9232` | `0.521557` | `0.352775` | `0.8601` | `0.8234` |
+| `2` | `2021` | **`0.621330`** | `0.613145` | `+0.008185` | `0.580604` | `0.409050` | `1.5111` | `0.578036` | `0.406505` | `1.5360` | `1.4092` |
+| `3` | `2019` | **`0.342221`** | `0.313650` | **`+0.028571`** | `0.405429` | `0.254256` | `0.6998` | `0.412759` | `0.260048` | `0.7732` | `0.5967` |
+| `4` | `2020` | **`0.523579`** | `0.502025` | `+0.021554` | `0.527067` | `0.357835` | `1.2947` | `0.525968` | `0.356823` | `1.3112` | `1.1858` |
+| `5` | `2019` | **`0.340397`** | `0.319400` | `+0.020997` | `0.412839` | `0.260112` | `0.8428` | `0.412349` | `0.259723` | `0.8824` | `0.9360` |
+| `6` | `2021` | **`0.606022`** | `0.597066` | `+0.008956` | `0.585452` | `0.413880` | `1.3665` | `0.585473` | `0.413901` | `1.3435` | `1.2550` |
+| `7` | `2018` | **`0.496999`** | `0.482515` | `+0.014484` | `0.525258` | `0.356169` | `0.9345` | `0.526515` | `0.357326` | `0.9659` | `0.8492` |
+| `8` | `2020` | **`0.505932`** | `0.489765` | `+0.016167` | `0.526063` | `0.356910` | `1.0360` | `0.523782` | `0.354813` | `1.0325` | `0.8160` |
+| `9` | `2018` | **`0.495304`** | `0.486275` | `+0.009029` | `0.521009` | `0.352273` | `1.2800` | `0.518131` | `0.349647` | `1.3204` | `1.0988` |
+| `10` | `2019` | **`0.345177`** | `0.320580` | `+0.024597` | `0.420969` | `0.266600` | `0.8964` | `0.419213` | `0.265193` | `0.9189` | `0.8307` |
+| `11` | `2018` | **`0.510368`** | `0.488357` | `+0.022011` | `0.525974` | `0.356828` | `1.3459` | `0.522988` | `0.354085` | `1.4046` | `1.1851` |
+
+*Audit context (`docs/WORKBENCH_MEGA_WAVE_SYNTHESIS_2026-12-22.md`): Verified published 12-fold LOYO ceiling is `0.475 ± 0.091` All (`Lahrichi et al., 2025`), `0.478 ± 0.085` Veg, and `0.478 ± 0.074` (`UTAE-AR` `3.16M`, `Guillen et al., 2026`). Non-comparable 2026 headlines (Fold-0-only `AR=4.24–4.82x`, `128x128` center crops, or `"Fire Continues"` subsets) are excluded from apples-to-apples rankings. Note: cross-year `AR` overshoot on `F02/F04/F06/F09/F11` is diagnosed to `Platt l2_reg * b^2` shrinking `b` toward `0` instead of `-ln(10)` and is the #1 target for post-hoc `E3` calibration.*
+
+### 1.2 Frozen `E1` Ensemble (`12 / 12` Folds Complete)
 
 `E1` is a 2-member logit-mean ensemble (`convnext_tiny` + `resnet18`, ImageNet-pretrained backbones, LTAE temporal attention with 16 heads, ConvGRU 1-step rollout `w=0.35`, reliability gating, BCE+TSDF loss over 43 directional physics/fire channels, 4-view D4 TTA, temperature & threshold fitted strictly on each fold's validation year).
 
@@ -124,6 +160,18 @@ Trained and evaluated on event-disjoint `WSTS 2020` splits (`121` train events /
 - **OOF Brier:** **`0.059511`** · **OOF ECE:** **`0.040976`**
 - **Confidence range:** `min = 0.032240`, `p10 = 0.091592`, `max = 0.995057`
 - **Abstention @ `0.45`:** **`42.72%`** (`oof_abstain_fraction_045 = 0.427245`, `breaks_045_abstain_gate=true`)
+
+### 3.3 `ITER9` Leak-Free `FCER+DUDES` & Nested Event-Level CRC (`Colab Tesla T4`, `test_evaluated=false`)
+
+Following the Dec 22 Red-Team Audit (`docs/WORKBENCH_MEGA_WAVE_SYNTHESIS_2026-12-22.md`), [`wildfire_front/ml/fcer_dudes.py`](../wildfire_front/ml/fcer_dudes.py) was patched to eliminate the `has_band` ground-truth leak (`y_arr[i].any()` removed; strictly observable `m_i.any() and (p_arr[i] >= 0.5).any()`) and enforce strictly nested inner-`GroupKFold` event-level Conformal Risk Control (`crc_granularity = "event_grouped_nested_oof"`, `mean_train_events = 64.0`). Legacy `ITER8` card-level `omega_r008` / `CRC` numbers are superseded by these verified leak-free results (`n_matched_pixels = 628,849 px`):
+
+| Run (`ITER9`, Leak-Free) | Matched Brier (Teacher `0.062091`) | Matched ECE | Matched AUROC (Teacher `0.837275`*) | `omega_r008` Brier | `omega_r008` ECE | `omega_r008` Abstain @ `0.45` | Nested Event CRC `α=0.10` Accepted (`event_risk`) |
+|---|---:|---:|---:|---:|---:|---:|---|
+| **`rich48_hybrid_s42`** | **`0.060594`** | `0.013903` | **`0.853814`** | `0.048688` | `0.036433` | **`40.09%`** (`pos 63.08%`) | **`98.45%`** (`0.042454 <= 0.10`, brier `0.052237`) |
+| **`rich64_totent_s1337`** | **`0.060594`** | **`0.013681`** | `0.851730` | **`0.047374`** | **`0.032332`** | `40.17%` (`pos 62.77%`) | **`98.61%`** (`0.043165 <= 0.10`, brier `0.052635`) |
+| **`rich48_totent_s42`** | `0.060979` | `0.014476` | `0.848751` | `0.049027` | `0.035763` | **`40.09%`** (`pos 63.08%`) | **`98.84%`** (`0.043621 <= 0.10`, brier `0.053118`) |
+
+*\*Note: `rich48_hybrid_s42` logs `teacher_matched_auroc = 0.789680` reflecting the teacher's hybrid/MI target vs. `0.837275` total entropy on `totent` runs.*
 
 ---
 
