@@ -13,6 +13,7 @@ Key E2 advances over frozen E1 (`train_track2_wsts_utae_ar.py`, untouched):
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -20,7 +21,7 @@ import os
 import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -76,17 +77,41 @@ def backbone_slug(backbone: str) -> str:
     return cleaned or "backbone"
 
 
-def resolve_amp_e2(device: torch.device, backbone: str = "") -> tuple[bool, torch.dtype, bool]:
-    """Return (amp_enabled, autocast_dtype, use_grad_scaler), keeping ConvNeXt/ViT/MetaFormer safe on SM<8."""
+def resolve_amp_e2(
+    device: torch.device, backbone: str = "", rollout_steps: int = 1
+) -> tuple[bool, torch.dtype, bool]:
+    """Return (amp_enabled, autocast_dtype, use_grad_scaler), keeping ConvNeXt/ViT/MetaFormer and AR rollout>=2 safe on SM<8."""
     if device.type != "cuda":
         return False, torch.float32, False
     major, _ = torch.cuda.get_device_capability(device)
     if major >= 8 and torch.cuda.is_bf16_supported():
         return True, torch.bfloat16, False
+    if int(rollout_steps) >= 2:
+        return False, torch.float32, False
     bb_low = backbone.lower()
     if any(tok in bb_low for tok in ("convnext", "swin", "eva", "vit", "caformer", "metaformer")):
         return False, torch.float32, False
     return True, torch.float16, True
+
+
+@contextlib.contextmanager
+def _eval_file_lock(lock_path: Path | None) -> Iterator[None]:
+    """Serialize heavy host-RAM evaluations across sibling processes on POSIX."""
+    if lock_path is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        yield
+        return
+    import fcntl
+
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
 
 
 def _summarize_size_stratified_ap(per_event: dict[str, dict[str, Any]]) -> dict[str, Any]:
@@ -254,9 +279,10 @@ def _evaluate_e2_tiled128_impl(
             x_43 = x_tiles
         spec_m = getattr(m, "spec", None)
         bb_name = str(getattr(spec_m, "backbone_name", ""))
+        r_steps = int(getattr(spec_m, "rollout_steps", 1))
         subset = str(getattr(spec_m, "feature_subset", "all"))
         vec_pairs = vector_pairs_for_subset(subset)
-        use_amp, amp_dtype, _ = resolve_amp_e2(device, bb_name)
+        use_amp, amp_dtype, _ = resolve_amp_e2(device, bb_name, rollout_steps=r_steps)
         x_sub = slice_wsts_feature_subset(x_43, subset)
 
         def _pred(z: torch.Tensor, _m: torch.nn.Module = m) -> torch.Tensor:
@@ -516,6 +542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--num-workers", type=int, default=-1)
     parser.add_argument("--max-cache-bytes", type=int, default=2_000_000_000)
     parser.add_argument("--skip-oof-cal", action="store_true")
+    parser.add_argument("--eval-lock-path", type=Path, default=None)
     parser.add_argument("--synthetic-smoke", action="store_true")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args(list(argv) if argv is not None else None)
@@ -536,7 +563,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if device.type == "cuda":
         torch.set_float32_matmul_precision("high")
-    use_amp, amp_dtype, use_scaler = resolve_amp_e2(device, args.backbone)
+    use_amp, amp_dtype, use_scaler = resolve_amp_e2(
+        device, args.backbone, rollout_steps=int(args.rollout_steps)
+    )
     scaler = torch.amp.GradScaler("cuda", enabled=use_scaler)
 
     use_mmap = args.mmap_dir is not None and not args.synthetic_smoke
@@ -858,45 +887,48 @@ def main(argv: Sequence[str] | None = None) -> int:
             if do_eval:
                 mid_tta = int(args.mid_tta_views)
                 mid_ov = float(args.mid_tile_overlap)
-                raw_rep = evaluate_e2_tiled128(
-                    [(model, 1.0)],
-                    val_loader,
-                    device,
-                    expected_year=expected_val_year,
-                    tile_overlap=mid_ov,
-                    tta_views=mid_tta,
-                    tile_batch_size=int(args.tile_batch_size),
-                    fit_calibration=False,
-                    skip_calibration=True,
-                    means=means,
-                    stds=stds,
-                )
-                chosen_rep = raw_rep
-                chosen_src = "raw"
-                if epoch == args.epochs or (args.epochs >= 6 and epoch >= (args.epochs * 2) // 3):
-                    saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
-                    try:
-                        model.load_state_dict(ema.shadow)
-                        ema_rep = evaluate_e2_tiled128(
-                            [(model, 1.0)],
-                            val_loader,
-                            device,
-                            expected_year=expected_val_year,
-                            tile_overlap=mid_ov,
-                            tta_views=mid_tta,
-                            tile_batch_size=int(args.tile_batch_size),
-                            fit_calibration=False,
-                            skip_calibration=True,
-                            means=means,
-                            stds=stds,
-                        )
-                    finally:
-                        model.load_state_dict(saved_state)
-                    if float(ema_rep["micro_average_precision"]) >= float(
-                        raw_rep["micro_average_precision"]
+                with _eval_file_lock(args.eval_lock_path):
+                    raw_rep = evaluate_e2_tiled128(
+                        [(model, 1.0)],
+                        val_loader,
+                        device,
+                        expected_year=expected_val_year,
+                        tile_overlap=mid_ov,
+                        tta_views=mid_tta,
+                        tile_batch_size=int(args.tile_batch_size),
+                        fit_calibration=False,
+                        skip_calibration=True,
+                        means=means,
+                        stds=stds,
+                    )
+                    chosen_rep = raw_rep
+                    chosen_src = "raw"
+                    if epoch == args.epochs or (
+                        args.epochs >= 6 and epoch >= (args.epochs * 2) // 3
                     ):
-                        chosen_rep = ema_rep
-                        chosen_src = "ema"
+                        saved_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                        try:
+                            model.load_state_dict(ema.shadow)
+                            ema_rep = evaluate_e2_tiled128(
+                                [(model, 1.0)],
+                                val_loader,
+                                device,
+                                expected_year=expected_val_year,
+                                tile_overlap=mid_ov,
+                                tta_views=mid_tta,
+                                tile_batch_size=int(args.tile_batch_size),
+                                fit_calibration=False,
+                                skip_calibration=True,
+                                means=means,
+                                stds=stds,
+                            )
+                        finally:
+                            model.load_state_dict(saved_state)
+                        if float(ema_rep["micro_average_precision"]) >= float(
+                            raw_rep["micro_average_precision"]
+                        ):
+                            chosen_rep = ema_rep
+                            chosen_src = "ema"
 
                 ap = float(chosen_rep["micro_average_precision"])
                 row["val_micro_ap"] = ap
@@ -918,18 +950,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         assert best_state_dict is not None and weights_path.is_file()
         model.load_state_dict({k: v.to(device) for k, v in best_state_dict.items()})
-        final_val_rep = evaluate_e2_tiled128(
-            [(model, 1.0)],
-            val_loader,
-            device,
-            expected_year=expected_val_year,
-            tile_overlap=float(args.tile_overlap),
-            tta_views=int(args.tta_views),
-            tile_batch_size=int(args.tile_batch_size),
-            compute_oof_calibration=not bool(args.skip_oof_cal),
-            means=means,
-            stds=stds,
-        )
+        with _eval_file_lock(args.eval_lock_path):
+            final_val_rep = evaluate_e2_tiled128(
+                [(model, 1.0)],
+                val_loader,
+                device,
+                expected_year=expected_val_year,
+                tile_overlap=float(args.tile_overlap),
+                tta_views=int(args.tta_views),
+                tile_batch_size=int(args.tile_batch_size),
+                compute_oof_calibration=not bool(args.skip_oof_cal),
+                means=means,
+                stds=stds,
+            )
         ckpt_sha = hashlib.sha256(weights_path.read_bytes()).hexdigest()
         scale_a = float(final_val_rep["affine_platt_sm_ef1"]["scale_a"])
         best_val_temp = float(1.0 / max(1e-3, scale_a))

@@ -72,8 +72,20 @@ def test_size_stratified_affine_platt_shrinkage_fallback_and_apply() -> None:
     assert probs[0].shape == logits[0].shape
 
 
-def test_e2_amp_and_dev_guards(tmp_path: Path) -> None:
+def test_e2_amp_and_dev_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert resolve_amp_e2(torch.device("cpu"), "caformer_s18.sail_in22k_ft_in1k") == (
+        False,
+        torch.float32,
+        False,
+    )
+    # SM<8 (e.g. T4) must disable FP16 AMP when rollout_steps >= 2 even for ResNet backbones.
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: (7, 5))
+    assert resolve_amp_e2(torch.device("cuda"), "resnet34d", rollout_steps=1) == (
+        True,
+        torch.float16,
+        True,
+    )
+    assert resolve_amp_e2(torch.device("cuda"), "resnet34d", rollout_steps=2) == (
         False,
         torch.float32,
         False,

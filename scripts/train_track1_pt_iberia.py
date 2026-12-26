@@ -47,7 +47,8 @@ from wildfire_front.ml.wsts_utae_ar_physics import ModelEMA  # noqa: E402
 PT_SEALED_TEST_YEAR = 2024
 PT_IN_CHANNELS = 19
 PT_ZAFM_CHANNELS = 4
-PT_PHYSICS_CHANNELS: tuple[int, ...] = tuple(range(11, 23))
+PT_LFMC_CHANNELS = 2
+PT_PHYSICS_CHANNELS: tuple[int, ...] = tuple(range(11, 25))
 PT_WEATHER_HORIZON_DIM = 4
 PT_GFS_LEARNED_SWEEP_VAL_IOU = 0.296541
 PT_DEFAULT_THRESHOLDS: tuple[float, ...] = (
@@ -197,6 +198,160 @@ class SkadiTerrainSampler:
         dz_dy, dz_dx = np.gradient(elev, float(cell_size_m))
         upslope = np.stack((dz_dx, dz_dy), axis=0).astype(np.float32)
         return elev, upslope
+
+
+class CausalLFMCSampler:
+    """Strictly causal Portuguese Live Fuel Moisture Content sampler ([lfmc_norm, lfmc_valid]).
+
+    Primary: Benali et al. 500 m weekly GeoTIFFs (LFMC_YYYYMMDD.tif, <=2023 only).
+    Fallback: Santos et al. 2.5 km NetCDF3 (LFMC_value.nc, <=2023 only).
+    Hard guards:
+      1. Raises RuntimeError if any Benali GeoTIFF with year >= 2024 is present.
+      2. Strictly uses sample_date < origin_date (no same-day or post-ignition readings).
+    """
+
+    def __init__(
+        self,
+        benali_dir: Path | None = None,
+        santos_nc: Path | None = None,
+        *,
+        max_year: int = 2023,
+    ) -> None:
+        self.max_year = int(max_year)
+        self._benali: list[tuple[int, Path]] = []
+        self._santos_dates: list[int] = []
+        self._santos_data: np.ndarray | None = None
+        self._santos_lon: np.ndarray | None = None
+        self._santos_lat: np.ndarray | None = None
+        self._transformer: Any = None
+        self.active = False
+
+        if benali_dir is not None and Path(benali_dir).is_dir():
+            import re as _re
+
+            for p in sorted(Path(benali_dir).glob("*.tif")):
+                m = _re.search(r"LFMC_(\d{4})(\d{2})(\d{2})", p.name)
+                if not m:
+                    continue
+                yr = int(m.group(1))
+                if yr > self.max_year:
+                    raise RuntimeError(
+                        f"SEALED YEAR GUARD: Benali LFMC file {p.name} exceeds max_year={self.max_year}"
+                    )
+                self._benali.append((int(m.group(1) + m.group(2) + m.group(3)), p))
+            self._benali.sort(key=lambda x: x[0])
+
+        if santos_nc is not None and Path(santos_nc).is_file():
+            from datetime import datetime as _dt
+            from datetime import timedelta as _td
+
+            from scipy.io import netcdf_file
+
+            base_d = _dt(1900, 1, 1)
+            with netcdf_file(str(santos_nc), "r", mmap=False) as f:
+                t_raw = f.variables["time"][:].copy()
+                lats = f.variables["lat"][:].copy().astype(np.float64)
+                lons = f.variables["lon"][:].copy().astype(np.float64)
+                vals = f.variables["LFMC"][:].copy().astype(np.float32)
+            keep_idx: list[int] = []
+            for idx, d_off in enumerate(t_raw):
+                d_obj = base_d + _td(days=int(d_off))
+                if d_obj.year <= self.max_year:
+                    keep_idx.append(idx)
+                    self._santos_dates.append(d_obj.year * 10000 + d_obj.month * 100 + d_obj.day)
+            if keep_idx:
+                self._santos_data = vals[keep_idx]
+                self._santos_lat = lats
+                self._santos_lon = lons
+
+        if self._benali or self._santos_data is not None:
+            import pyproj
+
+            self._transformer = pyproj.Transformer.from_crs("EPSG:3763", "EPSG:4326", always_xy=True)
+            self.active = True
+
+    @staticmethod
+    def _origin_date_int(row: dict[str, Any]) -> int:
+        import re as _re
+
+        times = row.get("input_times_naive") or []
+        if times:
+            m = _re.search(r"(\d{4})-(\d{2})-(\d{2})", str(times[-1]))
+            if m:
+                return int(m.group(1) + m.group(2) + m.group(3))
+        m2 = _re.search(r"(\d{2})(\d{2})(\d{4})", str(row.get("event", "")))
+        if m2:
+            return int(m2.group(3) + m2.group(2) + m2.group(1))
+        return 0
+
+    def sample_grid(
+        self,
+        affine_6: np.ndarray,
+        height_2x: int,
+        width_2x: int,
+        row: dict[str, Any],
+    ) -> np.ndarray:
+        out = np.zeros((PT_LFMC_CHANNELS, height_2x, width_2x), dtype=np.float32)
+        if not self.active or self._transformer is None:
+            return out
+        orig_d = self._origin_date_int(row)
+        if orig_d <= 0:
+            return out
+
+        ax, _, x0, _, ay, y0 = [float(v) for v in affine_6[:6]]
+        xs = x0 + (np.arange(width_2x, dtype=np.float64) * 2.0 + 1.0) * ax
+        ys = y0 + (np.arange(height_2x, dtype=np.float64) * 2.0 + 1.0) * ay
+        gx, gy = np.meshgrid(xs, ys)
+        lons, lats = self._transformer.transform(gx, gy)
+
+        # Primary: Benali 500 m weekly strictly before origin date
+        ben_hit: tuple[int, Path] | None = None
+        for dt_i, p in self._benali:
+            if dt_i < orig_d:
+                ben_hit = (dt_i, p)
+            else:
+                break
+        if ben_hit is not None:
+            import rasterio
+
+            with rasterio.open(ben_hit[1]) as src:
+                arr = src.read(1).astype(np.float32)
+                inv_tf = ~src.transform
+                cols_f, rows_f = inv_tf * (lons, lats)
+                rr = np.clip(np.rint(rows_f).astype(np.int32), 0, arr.shape[0] - 1)
+                cc = np.clip(np.rint(cols_f).astype(np.int32), 0, arr.shape[1] - 1)
+                vals = arr[rr, cc]
+            ok = np.isfinite(vals) & (vals > 1.0) & (vals < 350.0)
+            out[0, ok] = np.clip((vals[ok] - 95.0) / 30.0, -3.0, 3.0)
+            out[1, ok] = 1.0
+            if ok.any():
+                return out
+
+        # Fallback: Santos 2.5 km strictly before origin date
+        if self._santos_data is not None and self._santos_lat is not None and self._santos_lon is not None:
+            s_idx = -1
+            for i, dt_i in enumerate(self._santos_dates):
+                if dt_i < orig_d:
+                    s_idx = i
+                else:
+                    break
+            if s_idx >= 0:
+                grid = self._santos_data[s_idx]
+                ri = np.clip(
+                    np.argmin(np.abs(self._santos_lat[:, None] - lats.ravel()[None, :]), axis=0),
+                    0,
+                    grid.shape[0] - 1,
+                )
+                ci = np.clip(
+                    np.argmin(np.abs(self._santos_lon[:, None] - lons.ravel()[None, :]), axis=0),
+                    0,
+                    grid.shape[1] - 1,
+                )
+                vals = grid[ri, ci].reshape(height_2x, width_2x)
+                ok = np.isfinite(vals) & (vals > 1.0) & (vals < 350.0)
+                out[0, ok] = np.clip((vals[ok] - 95.0) / 30.0, -3.0, 3.0)
+                out[1, ok] = 1.0
+        return out
 
 
 class ZAFMFuelSampler:
@@ -367,6 +522,8 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
         split: str,
         terrain_dir: Path | None = None,
         zafm_tif: Path | None = None,
+        lfmc_benali_dir: Path | None = None,
+        lfmc_santos_nc: Path | None = None,
         cov_stats: dict[str, float] | None = None,
         crop_size: int | None = 96,
         augment_d4: bool = False,
@@ -390,7 +547,13 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
         self.augment_d4 = bool(augment_d4 and split == "train")
         self.rng = np.random.default_rng(seed)
         self.use_zafm = bool(zafm_tif is not None and Path(zafm_tif).is_file())
-        self.in_channels = PT_IN_CHANNELS + (PT_ZAFM_CHANNELS if self.use_zafm else 0)
+        lfmc_sampler = CausalLFMCSampler(lfmc_benali_dir, lfmc_santos_nc)
+        self.use_lfmc = bool(lfmc_sampler.active)
+        self.in_channels = (
+            PT_IN_CHANNELS
+            + (PT_ZAFM_CHANNELS if self.use_zafm else 0)
+            + (PT_LFMC_CHANNELS if self.use_lfmc else 0)
+        )
         sampler = SkadiTerrainSampler(terrain_dir)
         zafm_sampler = ZAFMFuelSampler(
             Path(zafm_tif) if self.use_zafm and zafm_tif is not None else None
@@ -399,7 +562,9 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
 
         staged_pairs: list[tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, float]] = []
         temp_targets: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
-        raw_covs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]] = []
+        raw_covs: list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]
+        ] = []
         try:
             for row in rows:
                 cid = str(row["id"])
@@ -458,6 +623,11 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
                     if self.use_zafm
                     else None
                 )
+                lfmc_2x = (
+                    lfmc_sampler.sample_grid(affine_6, hist_2x.shape[1], hist_2x.shape[2], row)
+                    if self.use_lfmc
+                    else None
+                )
 
                 gfs_path = gfs_dir / f"{cid}.npz"
                 if gfs_path.is_file():
@@ -492,12 +662,12 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
                     }
                     staged_pairs.append((meta, feat11, cur_2x, cand_valid_2x, dt_h))
                     temp_targets.append((tgt_2x, tsdf_2x, valid_2x.astype(np.uint8)))
-                    raw_covs.append((elev_2x, upslope_2x, w_k, zafm_2x))
+                    raw_covs.append((elev_2x, upslope_2x, w_k, zafm_2x, lfmc_2x))
         finally:
             zafm_sampler.close()
 
         stats = (
-            _compute_pt_cov_stats([(e, u, w) for e, u, w, _ in raw_covs])
+            _compute_pt_cov_stats([(e, u, w) for e, u, w, _, _ in raw_covs])
             if cov_stats is None
             else dict(cov_stats)
         )
@@ -509,6 +679,7 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
             upslope_2x,
             w_k,
             zafm_2x,
+            lfmc_2x,
         ) in zip(staged_pairs, temp_targets, raw_covs, strict=True):
             _, h2, w2 = feat11.shape
             u_norm = float(np.clip(w_k[0] / stats["wind_scale"], -3.0, 3.0))
@@ -536,6 +707,8 @@ class PTIrregularDataset(Dataset[dict[str, Any]]):
             parts = [feat11, phys]
             if zafm_2x is not None:
                 parts.append(zafm_2x)
+            if lfmc_2x is not None:
+                parts.append(lfmc_2x)
             feat_all = np.concatenate(parts, axis=0).astype(np.float16)
             wind_vec = np.broadcast_to(
                 np.array([u_norm, v_img_norm], dtype=np.float16)[:, None, None], (2, h2, w2)
@@ -990,6 +1163,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--terrain-dir", type=Path, default=ROOT / "data" / "external" / "hourly_pt_terrain_skadi"
     )
     parser.add_argument("--zafm-tif", type=Path, default=None)
+    parser.add_argument("--lfmc-benali-dir", type=Path, default=None)
+    parser.add_argument("--lfmc-santos-nc", type=Path, default=None)
     parser.add_argument("--out-dir", type=Path, default=ROOT / "outputs" / "track1_pt_iberia")
     parser.add_argument(
         "--arch", choices=("rh_nbnet", "hj_nbnet", "decoupled_selling"), default="hj_nbnet"
@@ -1025,6 +1200,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         split="train",
         terrain_dir=args.terrain_dir,
         zafm_tif=args.zafm_tif,
+        lfmc_benali_dir=args.lfmc_benali_dir,
+        lfmc_santos_nc=args.lfmc_santos_nc,
         crop_size=args.crop_size,
         augment_d4=True,
         max_cases=args.max_cases,
@@ -1035,6 +1212,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         split="val",
         terrain_dir=args.terrain_dir,
         zafm_tif=args.zafm_tif,
+        lfmc_benali_dir=args.lfmc_benali_dir,
+        lfmc_santos_nc=args.lfmc_santos_nc,
         cov_stats=train_ds.cov_stats,
         crop_size=None,
         augment_d4=False,
@@ -1092,6 +1271,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "schema": "wfd_pt_iberia_subdaily_ensemble_v1",
             "checkpoints": ckpt_names,
             "use_zafm": train_ds.use_zafm,
+            "use_lfmc": train_ds.use_lfmc,
             "in_channels": train_ds.in_channels,
             "tta_views": int(args.tta_views),
             "calibrated_train_threshold": float(ens_thr),
@@ -1279,6 +1459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "control_mode": args.control_mode,
         "covariate_dropout": float(args.covariate_dropout),
         "use_zafm": train_ds.use_zafm,
+        "use_lfmc": train_ds.use_lfmc,
         "in_channels": int(train_ds.in_channels),
         "tta_views": int(args.tta_views),
         "use_selling_loss": bool(args.arch == "decoupled_selling" or args.use_selling_loss_on_hj),
