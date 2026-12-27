@@ -518,8 +518,16 @@ def main() -> int:
     import torch
 
     t0 = time.perf_counter()
-    data_dir = Path("/kaggle/input") if Path("/kaggle/input").exists() else ROOT / "data/external/pyrostack_20434804/clean_packs"
-    out_root = Path("/kaggle/working/pyrostack_8yr_clean_out") if Path("/kaggle/working").exists() else ROOT / "outputs/pyrostack_8yr_clean"
+    kaggle_in = Path("/kaggle/input")
+    if kaggle_in.is_dir() and any(kaggle_in.rglob("pyrostack_*_clean_64.npz")):
+        data_dir = kaggle_in
+    else:
+        data_dir = ROOT / "data/external/pyrostack_20434804/clean_packs"
+    out_root = (
+        Path("/kaggle/working/pyrostack_8yr_clean_out")
+        if Path("/kaggle/working").is_dir() and kaggle_in.is_dir() and any(kaggle_in.rglob("pyrostack_*_clean_64.npz"))
+        else ROOT / "outputs/pyrostack_8yr_clean"
+    )
     out_root.mkdir(parents=True, exist_ok=True)
     if not (ROOT / "wildfire_front").exists() and Path("/tmp/WildfireFrontDynamics").exists():
         sys.path.insert(0, "/tmp/WildfireFrontDynamics")
