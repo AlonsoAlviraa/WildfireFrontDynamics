@@ -25,6 +25,24 @@ from typing import Any
 import pyproj
 import requests
 import shapefile
+from shapely.geometry import shape as shapely_shape
+
+
+def _aoi_coverage_ratio(aoi_geojson: dict[str, Any], feat: dict[str, Any]) -> float:
+    """Return fraction of AOI polygon covered by the scene footprint geometry."""
+    f_geom = feat.get("geometry")
+    if not f_geom:
+        return 0.0
+    try:
+        aoi_poly = shapely_shape(aoi_geojson)
+        if aoi_poly.is_empty or aoi_poly.area <= 0.0:
+            return 0.0
+        sc_poly = shapely_shape(f_geom)
+        if sc_poly.is_empty:
+            return 0.0
+        return float(aoi_poly.intersection(sc_poly).area / aoi_poly.area)
+    except Exception:
+        return 0.0
 
 ZIP_PATH = Path("data/external/pt_firesprd_v2/ZENODO_PT-FireSprd_v2.0.zip")
 OUT_DIR = Path("data/external/planet_pt_prefire_le2023")
@@ -151,6 +169,7 @@ def _search_best_prefire_scene(
     *,
     lookback_days: int = 30,
     max_cloud: float = 0.15,
+    min_aoi_coverage: float = 0.80,
 ) -> dict[str, Any] | None:
     ign_dt = datetime.strptime(fire["ign_date"], "%Y-%m-%d").replace(tzinfo=UTC)
     if ign_dt.year >= 2024:
@@ -187,17 +206,26 @@ def _search_best_prefire_scene(
     feats = r.json().get("features", [])
     if not feats:
         return None
+    # Filter out swath-edge partial clips that waste Planet E&R km2 quota
+    covered: list[tuple[float, dict[str, Any]]] = []
+    for ft in feats:
+        cov = _aoi_coverage_ratio(geom, ft)
+        if cov >= min_aoi_coverage:
+            covered.append((cov, ft))
+    if not covered:
+        return None
     # Prefer 8-band SuperDove analytic_8b_sr_udm2, lowest cloud cover, most recent strictly pre-ign
-    def _rank(ft):
+    def _rank(item: tuple[float, dict[str, Any]]):
+        cov, ft = item
         pr = ft.get("properties", {})
         assets = ft.get("assets", [])
         has_8b = 1 if "ortho_analytic_8b_sr" in assets else 0
         has_4b = 1 if "ortho_analytic_4b_sr" in assets else 0
         cc = float(pr.get("cloud_cover", 1.0))
         acq = str(pr.get("acquired", ""))
-        return (has_8b, has_4b, -cc, acq)
+        return (has_8b, has_4b, round(cov, 2), -cc, acq)
 
-    best = sorted(feats, key=_rank, reverse=True)[0]
+    best_cov, best = sorted(covered, key=_rank, reverse=True)[0]
     pr = best.get("properties", {})
     acq = str(pr.get("acquired", ""))
     if acq[:4].isdigit() and int(acq[:4]) >= 2024:
@@ -210,6 +238,7 @@ def _search_best_prefire_scene(
         "item_type": "PSScene",
         "acquired": acq,
         "cloud_cover": float(pr.get("cloud_cover", -1.0)),
+        "aoi_coverage": round(best_cov, 4),
         "product_bundle": bundle,
         "instrument": pr.get("instrument"),
         "aoi": geom,
@@ -221,6 +250,7 @@ def main() -> int:
     p.add_argument("--years", default="2023,2022,2021,2020,2019", help="Comma-separated <=2023 years")
     p.add_argument("--buf-m", type=float, default=350.0)
     p.add_argument("--max-cloud", type=float, default=0.15)
+    p.add_argument("--min-aoi-coverage", type=float, default=0.80, help="Reject swath-edge partial clips below this AOI fraction")
     p.add_argument("--max-fire-km2", type=float, default=90.0, help="Skip mega bounding boxes to maximize fire count per quota")
     p.add_argument("--max-total-km2", type=float, default=2800.0)
     p.add_argument("--execute", action="store_true", help="Actually submit Orders API clipped orders")
@@ -246,9 +276,21 @@ def main() -> int:
             continue
         if used_km2 + f["area_km2"] > args.max_total_km2:
             break
-        hit = _search_best_prefire_scene(headers, f, lookback_days=30, max_cloud=args.max_cloud)
+        hit = _search_best_prefire_scene(
+            headers,
+            f,
+            lookback_days=30,
+            max_cloud=args.max_cloud,
+            min_aoi_coverage=args.min_aoi_coverage,
+        )
         if hit is None:
-            hit = _search_best_prefire_scene(headers, f, lookback_days=60, max_cloud=min(0.25, args.max_cloud + 0.10))
+            hit = _search_best_prefire_scene(
+                headers,
+                f,
+                lookback_days=60,
+                max_cloud=min(0.25, args.max_cloud + 0.10),
+                min_aoi_coverage=args.min_aoi_coverage,
+            )
         if hit is None:
             no_hit += 1
             continue

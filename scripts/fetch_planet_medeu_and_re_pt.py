@@ -24,6 +24,24 @@ from typing import Any
 
 import shapefile
 from pyproj import Transformer
+from shapely.geometry import shape as shapely_shape
+
+
+def _aoi_coverage_ratio(aoi_geojson: dict[str, Any], feat: dict[str, Any]) -> float:
+    """Return fraction of AOI polygon covered by the scene footprint geometry."""
+    f_geom = feat.get("geometry")
+    if not f_geom:
+        return 0.0
+    try:
+        aoi_poly = shapely_shape(aoi_geojson)
+        if aoi_poly.is_empty or aoi_poly.area <= 0.0:
+            return 0.0
+        sc_poly = shapely_shape(f_geom)
+        if sc_poly.is_empty:
+            return 0.0
+        return float(aoi_poly.intersection(sc_poly).area / aoi_poly.area)
+    except Exception:
+        return 0.0
 
 ROOT = Path(__file__).resolve().parents[1]
 PT_ORDERS_JSON = ROOT / "data/external/planet_pt_prefire_le2023/PLANET_PT_PREFIRE_ORDERS.json"
@@ -71,6 +89,7 @@ def _search_best_prefire(
     allow_psscene: bool = True,
     max_lookback_days: int = 45,
     max_cloud: float = 0.15,
+    min_aoi_coverage: float = 0.80,
 ) -> dict[str, Any] | None:
     d0 = date.fromisoformat(start_date[:10])
     if d0.year > 2023:
@@ -107,28 +126,32 @@ def _search_best_prefire(
         if code != 200:
             continue
         feats = res.get("features", [])
-        # Strict causal filter + sort closest to ignition with lowest cloud
-        good = [
-            f for f in feats
-            if f.get("properties", {}).get("acquired", "")[:10] < start_date[:10]
-            and int(f.get("properties", {}).get("acquired", "9999")[:4]) <= 2023
-        ]
+        # Strict causal filter + AOI coverage guard (avoid swath-edge partial clips)
+        good: list[tuple[float, dict[str, Any]]] = []
+        for f in feats:
+            acq_s = f.get("properties", {}).get("acquired", "")
+            if acq_s[:10] < start_date[:10] and int(acq_s[:4] if acq_s[:4].isdigit() else "9999") <= 2023:
+                cov = _aoi_coverage_ratio(geom, f)
+                if cov >= min_aoi_coverage:
+                    good.append((cov, f))
         if not good:
             continue
-        # Prefer newest acquisition (closest pre-fire), tie-break by lowest cloud_cover
+        # Prefer newest acquisition (closest pre-fire), tie-break by coverage then lowest cloud_cover
         good.sort(
-            key=lambda f: (
-                -date.fromisoformat(f["properties"]["acquired"][:10]).toordinal(),
-                float(f["properties"].get("cloud_cover", 1.0)),
+            key=lambda item: (
+                -date.fromisoformat(item[1]["properties"]["acquired"][:10]).toordinal(),
+                -round(item[0], 2),
+                float(item[1]["properties"].get("cloud_cover", 1.0)),
             )
         )
-        best = good[0]
+        best_cov, best = good[0]
         return {
             "item_type": item_type,
             "product_bundle": bundle,
             "item_id": best["id"],
             "acquired": best["properties"]["acquired"],
             "cloud_cover": float(best["properties"].get("cloud_cover", 0.0)),
+            "aoi_coverage": round(best_cov, 4),
             "instrument": best["properties"].get("instrument", item_type),
         }
     return None
@@ -201,6 +224,7 @@ def main() -> int:
     ap.add_argument("--execute", action="store_true")
     ap.add_argument("--max-total-km2", type=float, default=880.0)
     ap.add_argument("--max-orders", type=int, default=90)
+    ap.add_argument("--min-aoi-coverage", type=float, default=0.80, help="Reject swath-edge partial clips below this AOI fraction")
     args = ap.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -219,7 +243,14 @@ def main() -> int:
     for s in pt_failed_2016:
         if used_km2 + s["area_km2"] > args.max_total_km2:
             continue
-        hit = _search_best_prefire(s["bbox_4326"], s["ign_date"], tok, allow_psscene=False, max_lookback_days=60)
+        hit = _search_best_prefire(
+            s["bbox_4326"],
+            s["ign_date"],
+            tok,
+            allow_psscene=False,
+            max_lookback_days=60,
+            min_aoi_coverage=args.min_aoi_coverage,
+        )
         if hit:
             rec = {
                 "source": "pt_2016_rapideye_fallback",
@@ -243,7 +274,14 @@ def main() -> int:
             break
         if used_km2 + t["area_km2"] > args.max_total_km2:
             continue
-        hit = _search_best_prefire(t["bbox_4326"], t["start_date"], tok, allow_psscene=True, max_lookback_days=45)
+        hit = _search_best_prefire(
+            t["bbox_4326"],
+            t["start_date"],
+            tok,
+            allow_psscene=True,
+            max_lookback_days=45,
+            min_aoi_coverage=args.min_aoi_coverage,
+        )
         if hit:
             rec = {**t, **hit}
             matched.append(rec)
