@@ -36,7 +36,6 @@ from wildfire_front.ml.pyrostack_clean_loader import (  # noqa: E402
     NUM_OUT_CHANNELS,
     apply_masked_channel_stats,
     extract_raw_physics_vectors,
-    fit_masked_channel_stats,
     sanitize_pyrostack_array,
 )
 
@@ -226,7 +225,7 @@ def train_unet(
         out = np.zeros((len(x_arr), x_arr.shape[2], x_arr.shape[3]), dtype=np.float32)
         with torch.no_grad():
             for s in range(0, len(x_arr), 96):
-                xb = torch.from_numpy(x_arr[s : s + 96]).to(dev)
+                xb = torch.from_numpy(np.asarray(x_arr[s : s + 96], dtype=np.float32)).to(dev)
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
                     out[s : s + 96] = m(xb)[:, 0].float().cpu().numpy()
         return out
@@ -240,9 +239,9 @@ def train_unet(
             bi = perm[s : s + batch_size]
             if len(bi) < 8:
                 continue
-            xb = torch.from_numpy(x_tr[bi]).to(dev)
-            yb = torch.from_numpy(y_tr[bi, None].astype(np.float32)).to(dev)
-            vb = torch.from_numpy(v_tr[bi, None].astype(np.float32)).to(dev)
+            xb = torch.from_numpy(np.asarray(x_tr[bi], dtype=np.float32)).to(dev)
+            yb = torch.from_numpy(np.asarray(y_tr[bi, None], dtype=np.float32)).to(dev)
+            vb = torch.from_numpy(np.asarray(v_tr[bi, None], dtype=np.float32)).to(dev)
             unb = (xb[:, 0:1] < 0.5).float() * vb
             obs_px = xb[:, 0].sum(dim=(-2, -1))
             opt.zero_grad(set_to_none=True)
@@ -376,10 +375,10 @@ def train_rh_nbnet_clean(
         out = np.zeros((len(xa), xa.shape[2], xa.shape[3]), dtype=np.float32)
         with torch.no_grad():
             for s in range(0, len(xa), 64):
-                xb = torch.from_numpy(xa[s : s + 64]).to(dev)
-                wb = torch.from_numpy(wa[s : s + 64]).to(dev)
-                sb = torch.from_numpy(sa[s : s + 64]).to(dev)
-                vb = torch.from_numpy(va[s : s + 64, None].astype(np.float32)).to(dev)
+                xb = torch.from_numpy(np.asarray(xa[s : s + 64], dtype=np.float32)).to(dev)
+                wb = torch.from_numpy(np.asarray(wa[s : s + 64], dtype=np.float32)).to(dev)
+                sb = torch.from_numpy(np.asarray(sa[s : s + 64], dtype=np.float32)).to(dev)
+                vb = torch.from_numpy(np.asarray(va[s : s + 64, None], dtype=np.float32)).to(dev)
                 cur = (xb[:, 0:1] > 0.5).float()
                 cand = (1.0 - cur) * vb
                 if ctrl == "constant":
@@ -400,11 +399,11 @@ def train_rh_nbnet_clean(
             bi = perm[s : s + batch_size]
             if len(bi) < 8:
                 continue
-            xb = torch.from_numpy(x_tr[bi]).to(dev)
-            wb = torch.from_numpy(w_tr[bi]).to(dev)
-            sb = torch.from_numpy(s_tr[bi]).to(dev)
-            yb = torch.from_numpy(y_tr[bi, None].astype(np.float32)).to(dev)
-            vb = torch.from_numpy(v_tr[bi, None].astype(np.float32)).to(dev)
+            xb = torch.from_numpy(np.asarray(x_tr[bi], dtype=np.float32)).to(dev)
+            wb = torch.from_numpy(np.asarray(w_tr[bi], dtype=np.float32)).to(dev)
+            sb = torch.from_numpy(np.asarray(s_tr[bi], dtype=np.float32)).to(dev)
+            yb = torch.from_numpy(np.asarray(y_tr[bi, None], dtype=np.float32)).to(dev)
+            vb = torch.from_numpy(np.asarray(v_tr[bi, None], dtype=np.float32)).to(dev)
             cur = (xb[:, 0:1] > 0.5).float()
             cand = (1.0 - cur) * vb
             opt.zero_grad(set_to_none=True)
@@ -456,58 +455,110 @@ def train_rh_nbnet_clean(
     return rep
 
 
-def load_clean_8yr_split(data_dir: Path) -> dict[str, np.ndarray]:
-    """Load all 8 clean years, mask sentinels BEFORE train-only stats, split 2022 val & 2023 OOD test."""
-    xs_tr, ms_tr, ys_tr, vs_tr, ws_tr, ss_tr = [], [], [], [], [], []
-    x_22, m_22, y_22, v_22, w_22, s_22 = None, None, None, None, None, None
+def load_clean_8yr_split(data_dir: Path, cache_dir: Path | None = None) -> dict[str, Any]:
+    """Stream all 8 clean years with <2.5 GB peak host RAM using exact online stats + float16 memmap."""
+    c_dir = (cache_dir or (data_dir / "_mmap_cache")).resolve()
+    c_dir.mkdir(parents=True, exist_ok=True)
+    # Remove unused imports check: we compute exact float64 masked mean/std streaming year-by-year.
+    yr_paths = {yr: sorted(data_dir.rglob(f"pyrostack_{yr}_clean_64.npz"))[0] for yr in (*TRAIN_YEARS, TEST_YEAR)}
+
+    # Fixed holdout of 1,200 pairs from 2022 (causal-fuel year) for val/calibration.
+    d22_meta = np.load(yr_paths["2022"], mmap_mode="r")
+    n_22 = int(d22_meta["X"].shape[0])
+    h_px, w_px = int(d22_meta["X"].shape[2]), int(d22_meta["X"].shape[3])
+    rng = np.random.default_rng(20261227)
+    perm22 = rng.permutation(n_22)
+    va_mask_22 = np.zeros(n_22, dtype=bool)
+    va_mask_22[perm22[:1200]] = True
+    tr_mask_22 = ~va_mask_22
+    del d22_meta
+
+    # Pass 1: exact online float64 train-only masked stats + total train count (1 year in RAM at a time).
+    sum_x = np.zeros(25, dtype=np.float64)
+    sum_x2 = np.zeros(25, dtype=np.float64)
+    cnt_x = np.zeros(25, dtype=np.int64)
+    yr_counts: dict[str, int] = {}
+    n_tr_total = 0
     for yr in TRAIN_YEARS:
-        p = sorted(data_dir.rglob(f"pyrostack_{yr}_clean_64.npz"))[0]
-        d = np.load(p)
+        d = np.load(yr_paths[yr])
+        xc, vm = sanitize_pyrostack_array(d["X"], year=yr, append_fuel_mask=False)
+        if yr == "2022":
+            xc, vm = xc[tr_mask_22], vm[tr_mask_22]
+        yr_counts[yr] = int(len(xc))
+        n_tr_total += yr_counts[yr]
+        for c in PHYS_CH:
+            m = vm[:, c]
+            if m.any():
+                vals = xc[:, c][m].astype(np.float64)
+                sum_x[c] += float(vals.sum())
+                sum_x2[c] += float((vals * vals).sum())
+                cnt_x[c] += int(vals.size)
+        del d, xc, vm
+        gc.collect()
+
+    mu = np.zeros(25, dtype=np.float32)
+    sd = np.ones(25, dtype=np.float32)
+    for c in PHYS_CH:
+        if cnt_x[c] > 0:
+            m_val = sum_x[c] / cnt_x[c]
+            var_val = max(0.0, (sum_x2[c] / cnt_x[c]) - m_val * m_val)
+            mu[c] = float(m_val)
+            sd[c] = max(1e-3, float(math.sqrt(var_val)))
+    print(f"[PyroStack 8yr CLEAN] online stats done: n_tr={n_tr_total}, n_va=1200", flush=True)
+
+    # Pass 2: stream normalized float16 inputs + raw physical wind/slope directly into disk memmaps.
+    x_tr_mm = np.memmap(c_dir / "x_tr.mmap", dtype=np.float16, mode="w+", shape=(n_tr_total, NUM_OUT_CHANNELS, h_px, w_px))
+    w_tr_mm = np.memmap(c_dir / "w_tr.mmap", dtype=np.float16, mode="w+", shape=(n_tr_total, 2, h_px, w_px))
+    s_tr_mm = np.memmap(c_dir / "s_tr.mmap", dtype=np.float16, mode="w+", shape=(n_tr_total, 2, h_px, w_px))
+    y_tr = np.zeros((n_tr_total, h_px, w_px), dtype=np.uint8)
+    v_tr = np.zeros((n_tr_total, h_px, w_px), dtype=np.uint8)
+
+    x_va = np.zeros((1200, NUM_OUT_CHANNELS, h_px, w_px), dtype=np.float16)
+    w_va = np.zeros((1200, 2, h_px, w_px), dtype=np.float16)
+    s_va = np.zeros((1200, 2, h_px, w_px), dtype=np.float16)
+    y_va = np.zeros((1200, h_px, w_px), dtype=np.uint8)
+    v_va = np.zeros((1200, h_px, w_px), dtype=np.uint8)
+
+    off = 0
+    for yr in TRAIN_YEARS:
+        d = np.load(yr_paths[yr])
         xc, vm = sanitize_pyrostack_array(d["X"], year=yr, append_fuel_mask=True)
         wx, sx = extract_raw_physics_vectors(xc)
+        xc = apply_masked_channel_stats(xc, vm, mu, sd)
+        y_arr = (d["Y"] > 0.5).astype(np.uint8)
+        v_arr = (d["V"] > 0.5).astype(np.uint8)
         if yr == "2022":
-            x_22, m_22, y_22, v_22, w_22, s_22 = xc, vm, d["Y"], d["V"], wx, sx
-        else:
-            xs_tr.append(xc)
-            ms_tr.append(vm)
-            ys_tr.append(d["Y"])
-            vs_tr.append(d["V"])
-            ws_tr.append(wx)
-            ss_tr.append(sx)
+            x_va[:] = xc[va_mask_22].astype(np.float16)
+            w_va[:] = wx[va_mask_22].astype(np.float16)
+            s_va[:] = sx[va_mask_22].astype(np.float16)
+            y_va[:] = y_arr[va_mask_22]
+            v_va[:] = v_arr[va_mask_22]
+            xc, wx, sx, y_arr, v_arr = xc[tr_mask_22], wx[tr_mask_22], sx[tr_mask_22], y_arr[tr_mask_22], v_arr[tr_mask_22]
+        n_y = len(xc)
+        x_tr_mm[off : off + n_y] = xc.astype(np.float16)
+        w_tr_mm[off : off + n_y] = wx.astype(np.float16)
+        s_tr_mm[off : off + n_y] = sx.astype(np.float16)
+        y_tr[off : off + n_y] = y_arr
+        v_tr[off : off + n_y] = v_arr
+        off += n_y
+        del d, xc, vm, wx, sx, y_arr, v_arr
+        gc.collect()
+    x_tr_mm.flush()
+    w_tr_mm.flush()
+    s_tr_mm.flush()
 
-    p23 = sorted(data_dir.rglob(f"pyrostack_{TEST_YEAR}_clean_64.npz"))[0]
-    d23 = np.load(p23)
-    x_te, m_te = sanitize_pyrostack_array(d23["X"], year=TEST_YEAR, append_fuel_mask=True)
-    w_te, s_te = extract_raw_physics_vectors(x_te)
-    y_te, v_te = d23["Y"], d23["V"]
+    d23 = np.load(yr_paths[TEST_YEAR])
+    xc23, vm23 = sanitize_pyrostack_array(d23["X"], year=TEST_YEAR, append_fuel_mask=True)
+    w_te, s_te = extract_raw_physics_vectors(xc23)
+    x_te = apply_masked_channel_stats(xc23, vm23, mu, sd).astype(np.float16)
+    y_te = (d23["Y"] > 0.5).astype(np.uint8)
+    v_te = (d23["V"] > 0.5).astype(np.uint8)
+    w_te, s_te = w_te.astype(np.float16), s_te.astype(np.float16)
+    del d23, xc23, vm23
+    gc.collect()
 
-    # Hold out 1,200 pairs from 2022 (causal-fuel year!) strictly for val/calibration; train on rest + 2012-2017.
-    assert x_22 is not None and m_22 is not None and y_22 is not None and v_22 is not None and w_22 is not None and s_22 is not None
-    rng = np.random.default_rng(20261227)
-    perm22 = rng.permutation(len(x_22))
-    va_i, tr22_i = perm22[:1200], perm22[1200:]
-    xs_tr.append(x_22[tr22_i])
-    ms_tr.append(m_22[tr22_i])
-    ys_tr.append(y_22[tr22_i])
-    vs_tr.append(v_22[tr22_i])
-    ws_tr.append(w_22[tr22_i])
-    ss_tr.append(s_22[tr22_i])
-
-    x_tr = np.concatenate(xs_tr, axis=0)
-    m_tr = np.concatenate(ms_tr, axis=0)
-    y_tr = np.concatenate(ys_tr, axis=0)
-    v_tr = np.concatenate(vs_tr, axis=0)
-    w_tr = np.concatenate(ws_tr, axis=0)
-    s_tr = np.concatenate(ss_tr, axis=0)
-
-    x_va, m_va, y_va, v_va, w_va, s_va = x_22[va_i], m_22[va_i], y_22[va_i], v_22[va_i], w_22[va_i], s_22[va_i]
-
-    mu, sd = fit_masked_channel_stats(x_tr, m_tr)
-    x_tr = apply_masked_channel_stats(x_tr, m_tr, mu, sd)
-    x_va = apply_masked_channel_stats(x_va, m_va, mu, sd)
-    x_te = apply_masked_channel_stats(x_te, m_te, mu, sd)
     return {
-        "x_tr": x_tr, "y_tr": y_tr, "v_tr": v_tr, "w_tr": w_tr, "s_tr": s_tr,
+        "x_tr": x_tr_mm, "y_tr": y_tr, "v_tr": v_tr, "w_tr": w_tr_mm, "s_tr": s_tr_mm,
         "x_va": x_va, "y_va": y_va, "v_va": v_va, "w_va": w_va, "s_va": s_va,
         "x_te": x_te, "y_te": y_te, "v_te": v_te, "w_te": w_te, "s_te": s_te,
         "norm_means": mu, "norm_stds": sd,
@@ -540,7 +591,7 @@ def main() -> int:
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[PyroStack 8yr CLEAN] device={torch.cuda.get_device_name(0) if dev.type == 'cuda' else 'cpu'}", flush=True)
-    sp = load_clean_8yr_split(data_dir)
+    sp = load_clean_8yr_split(data_dir, cache_dir=out_root / "_mmap_cache")
     print(f"[PyroStack 8yr CLEAN] tr={len(sp['x_tr'])} va={len(sp['x_va'])} te_2023={len(sp['x_te'])} ch={sp['x_tr'].shape[1]}", flush=True)
 
     r_ct, vz_ct, tz_ct = train_unet(
@@ -592,6 +643,8 @@ def main() -> int:
     bundle = out_root.parent / "pyrostack_8yr_clean_bundle.tar.gz"
     with tarfile.open(bundle, "w:gz") as tf:
         for p in sorted(out_root.iterdir()):
+            if p.name == "_mmap_cache":
+                continue
             tf.add(p, arcname=p.name)
     print(f"[BUNDLE READY] {bundle} ({bundle.stat().st_size/1e6:.1f} MB)", flush=True)
     return 0
