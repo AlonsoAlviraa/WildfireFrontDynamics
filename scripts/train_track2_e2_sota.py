@@ -50,7 +50,10 @@ from wildfire_front.ml.d4_vector_aug import (  # noqa: E402
     transform_sincos_channels_d4,
 )
 from wildfire_front.ml.physics_controls import VALID_CONTROL_MODES  # noqa: E402
-from wildfire_front.ml.track2_loss_vagabond import VagabondAsymLogitPartLoss  # noqa: E402
+from wildfire_front.ml.track2_loss_vagabond import (  # noqa: E402
+    VagabondAsymLogitPartLoss,
+    VagabondVerbatimLoss,
+)
 from wildfire_front.ml.wsts_12fold_protocol import official_fold_row  # noqa: E402
 from wildfire_front.ml.wsts_event_metrics import EventAPAccumulator, ordered_event_id  # noqa: E402
 from wildfire_front.ml.wsts_smallfire_v2 import (  # noqa: E402
@@ -531,7 +534,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--use-physics-attention", action="store_true")
     parser.add_argument("--use-advection", action="store_true")
     parser.add_argument(
-        "--loss-mode", choices=("focal_tversky", "bce_tsdf", "vagabond_asym"), default="bce_tsdf"
+        "--loss-mode",
+        choices=("focal_tversky", "bce_tsdf", "vagabond_asym", "vagabond_verbatim"),
+        default="bce_tsdf",
     )
     parser.add_argument("--bce-pos-weight", type=float, default=10.0)
     parser.add_argument("--soft-dice-weight", type=float, default=0.10)
@@ -667,16 +672,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     ).to(device)
 
-    criterion_vag = (
+    criterion_vag: VagabondAsymLogitPartLoss | VagabondVerbatimLoss | None = (
         VagabondAsymLogitPartLoss(
             pos_weight=float(args.bce_pos_weight),
             tsdf_weight=float(args.tsdf_weight),
         )
         if args.loss_mode == "vagabond_asym"
+        else VagabondVerbatimLoss(
+            pos_weight=float(args.bce_pos_weight),
+            tsdf_weight=float(args.tsdf_weight),
+        )
+        if args.loss_mode == "vagabond_verbatim"
         else None
     )
     criterion = SmallFireAwareLoss(
-        loss_mode="bce_tsdf" if args.loss_mode == "vagabond_asym" else args.loss_mode,
+        loss_mode="bce_tsdf"
+        if args.loss_mode in ("vagabond_asym", "vagabond_verbatim")
+        else args.loss_mode,
         bce_pos_weight=float(args.bce_pos_weight),
         soft_dice_weight=float(args.soft_dice_weight),
         tsdf_weight=float(args.tsdf_weight),
@@ -828,12 +840,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     assert isinstance(out, dict)
                     if criterion_vag is not None:
                         obs_px = observable_fire_size_pixels(obs_43)
-                        loss = criterion_vag(
-                            out["logits"],
-                            yb,
-                            obs_ch39_px=obs_px,
-                            tsdf=tsdf_tgt,
-                        )
+                        if isinstance(criterion_vag, VagabondVerbatimLoss):
+                            loss = criterion_vag(
+                                out["logits"],
+                                yb,
+                                obs_ch39_px=obs_px,
+                                tsdf_pred=out["tsdf"],
+                                tsdf_target=tsdf_tgt,
+                            )
+                        else:
+                            loss = criterion_vag(
+                                out["logits"],
+                                yb,
+                                obs_ch39_px=obs_px,
+                                tsdf=tsdf_tgt,
+                            )
                     else:
                         loss = criterion(
                             out["logits"],
@@ -852,12 +873,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                         if bool(valid_y2.any()):
                             if criterion_vag is not None:
                                 obs_px2 = observable_fire_size_pixels(obs_43[valid_y2])
-                                loss2 = criterion_vag(
-                                    out["rollout_logits"][valid_y2, 1],
-                                    yb2[valid_y2],
-                                    obs_ch39_px=obs_px2,
-                                    tsdf=None,
-                                )
+                                if isinstance(criterion_vag, VagabondVerbatimLoss):
+                                    loss2 = criterion_vag(
+                                        out["rollout_logits"][valid_y2, 1],
+                                        yb2[valid_y2],
+                                        obs_ch39_px=obs_px2,
+                                        tsdf_pred=out["rollout_tsdf"][valid_y2, 1]
+                                        if "rollout_tsdf" in out
+                                        else None,
+                                        tsdf_target=None,
+                                    )
+                                else:
+                                    loss2 = criterion_vag(
+                                        out["rollout_logits"][valid_y2, 1],
+                                        yb2[valid_y2],
+                                        obs_ch39_px=obs_px2,
+                                        tsdf=None,
+                                    )
                             else:
                                 loss2 = criterion(
                                     out["rollout_logits"][valid_y2, 1],

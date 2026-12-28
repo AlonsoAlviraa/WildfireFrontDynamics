@@ -150,3 +150,79 @@ class VagabondAsymLogitPartLoss(nn.Module):
             + self.rank_weight * loss_rank
             + self.tsdf_weight * loss_tsdf
         )
+
+
+class VagabondVerbatimLoss(nn.Module):
+    """Exact verbatim `prog-vagabond-emu #23` loss harvested from Google Labs thread `64ae4372`.
+
+    Key differences vs `VagabondAsymLogitPartLoss` (enabling clean 1-variable A/B on real GPU):
+    - Batch-mean normalized causal weights (`weights / weights.mean()`).
+    - Per-tile mean-normalized TSDF-halo negative weighting.
+    - Softplus global partition ranking surrogate (`softplus(-1.2*(z-1.0))` & `softplus(1.6*(z+1.2))`).
+    - Auxiliary `smooth_l1_loss(tsdf_pred, tsdf_target)` regression instead of `probs * relu(tsdf)`.
+    """
+
+    def __init__(self, *, pos_weight: float = 10.0, tsdf_weight: float = 0.02) -> None:
+        super().__init__()
+        self.pos_weight = float(pos_weight)
+        self.tsdf_weight = float(tsdf_weight)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        obs_ch39_px: torch.Tensor,
+        *,
+        tsdf_pred: torch.Tensor | None = None,
+        tsdf_target: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        lg_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
+        tg_f = targets[:, 0].float() if targets.ndim == 4 else targets.float()
+        lg_clamped = torch.nan_to_num(lg_f, nan=0.0, posinf=30.0, neginf=-30.0).clamp(-30.0, 30.0)
+        tg_safe = torch.clamp(torch.nan_to_num(tg_f, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+
+        weights = compute_causal_neg_weights(obs_ch39_px).to(device=lg_f.device, dtype=torch.float32)
+        if weights.numel() > 0:
+            weights = weights / weights.mean().clamp_min(1e-6)
+        w_norm = weights / weights.sum().clamp_min(1e-6)
+        w_map = weights.view(-1, 1, 1)
+
+        pos_mask = (tg_safe > 0.5).to(dtype=torch.float32)
+        neg_mask = 1.0 - pos_mask
+
+        if tsdf_target is not None:
+            t_tsdf = torch.nan_to_num(
+                tsdf_target[:, 0].float() if tsdf_target.ndim == 4 else tsdf_target.float(),
+                nan=1.0,
+                posinf=10.0,
+                neginf=-10.0,
+            )
+            halo = 1.0 + 0.45 * torch.exp(-3.0 * torch.abs(t_tsdf))
+            neg_w = neg_mask * halo
+            neg_w = neg_w / neg_w.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+        else:
+            t_tsdf = None
+            neg_w = neg_mask
+
+        # 1. Unified BCE + causal hard-negative suppression around universal Bayes gauge
+        bce = F.binary_cross_entropy_with_logits(lg_clamped, tg_safe, reduction="none")
+        neg_hinge = F.softplus(1.4 * (lg_clamped + 0.8)) ** 2
+        total = ((self.pos_weight * pos_mask + neg_w) * bce + 0.14 * w_map * neg_w * neg_hinge).mean()
+
+        # 2. Single-line global partition ranking surrogate (zero branching, O(N))
+        p_part = (F.softplus(-1.2 * (lg_clamped - 1.0)) * pos_mask).sum() / pos_mask.sum().clamp_min(1.0)
+        n_part = (F.softplus(1.6 * (lg_clamped + 1.2)) * neg_w * w_map).sum() / neg_w.sum().clamp_min(1.0)
+        total = total + 0.30 * torch.log1p(5.0 * p_part * n_part)
+
+        # 3. Auxiliary TSDF regression
+        if tsdf_pred is not None and t_tsdf is not None and self.tsdf_weight > 0.0:
+            p_tsdf = torch.nan_to_num(
+                tsdf_pred[:, 0].float() if tsdf_pred.ndim == 4 else tsdf_pred.float(),
+                nan=0.0,
+                posinf=10.0,
+                neginf=-10.0,
+            )
+            sl1_per = F.smooth_l1_loss(p_tsdf, t_tsdf, reduction="none").mean(dim=(-2, -1))
+            total = total + self.tsdf_weight * (w_norm * sl1_per).sum()
+
+        return total

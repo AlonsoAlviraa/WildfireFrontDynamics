@@ -85,3 +85,36 @@ def test_integration_with_observable_fire_size_pixels_4d_and_5d() -> None:
         loss.backward()
         assert z.grad is not None and torch.all(torch.isfinite(z.grad))
         z.grad = None
+
+
+def test_vagabond_verbatim_grad_ratio_and_tsdf_regression() -> None:
+    from wildfire_front.ml.track2_loss_vagabond import VagabondVerbatimLoss
+
+    loss_fn = VagabondVerbatimLoss(pos_weight=10.0, tsdf_weight=0.02)
+    z = torch.full((2, 1, 128, 128), -2.0, requires_grad=True)
+    y = torch.zeros((2, 1, 128, 128))
+    y[0, 0, 60:62, 60:65] = 1.0  # 10 px
+    y[1, 0, 20:60, 20:120] = 1.0  # 4,000 px
+    obs = torch.tensor([10.0, 4000.0])
+    tsdf_t = torch.where(y > 0.5, torch.full_like(y, -0.1), torch.full_like(y, 0.3))
+    tsdf_p = torch.zeros_like(tsdf_t, requires_grad=True)
+
+    loss = loss_fn(z, y, obs_ch39_px=obs, tsdf_pred=tsdf_p, tsdf_target=tsdf_t)
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert z.grad is not None and torch.all(torch.isfinite(z.grad))
+    assert tsdf_p.grad is not None and torch.all(torch.isfinite(tsdf_p.grad))
+
+    g_small = float(z.grad[0][y[0] > 0.5].abs().mean().item())
+    g_large = float(z.grad[1][y[1] > 0.5].abs().mean().item())
+    ratio = max(g_small, g_large) / max(1e-12, min(g_small, g_large))
+    assert ratio <= 2.0, f"Verbatim grad ratio too large: {ratio:.3f}x"
+
+    # Empty & all-positive & BF16 safety
+    for val in (0.0, 1.0):
+        ze = torch.zeros((2, 1, 32, 32), dtype=torch.bfloat16, requires_grad=True)
+        ye = torch.full((2, 1, 32, 32), val, dtype=torch.bfloat16)
+        le = loss_fn(ze, ye, obs_ch39_px=torch.tensor([20.0, 300.0], dtype=torch.bfloat16))
+        assert torch.isfinite(le)
+        le.backward()
+        assert ze.grad is not None and torch.all(torch.isfinite(ze.grad))
