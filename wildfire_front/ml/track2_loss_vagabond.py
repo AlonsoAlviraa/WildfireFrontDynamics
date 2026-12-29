@@ -173,6 +173,7 @@ class VagabondVerbatimLoss(nn.Module):
         targets: torch.Tensor,
         obs_ch39_px: torch.Tensor,
         *,
+        valid_mask: torch.Tensor | None = None,
         tsdf_pred: torch.Tensor | None = None,
         tsdf_target: torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -180,6 +181,11 @@ class VagabondVerbatimLoss(nn.Module):
         tg_f = targets[:, 0].float() if targets.ndim == 4 else targets.float()
         lg_clamped = torch.nan_to_num(lg_f, nan=0.0, posinf=30.0, neginf=-30.0).clamp(-30.0, 30.0)
         tg_safe = torch.clamp(torch.nan_to_num(tg_f, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        if valid_mask is not None:
+            vm = valid_mask[:, 0].float() if valid_mask.ndim == 4 else valid_mask.float()
+            vm = torch.clamp(torch.nan_to_num(vm, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        else:
+            vm = None
 
         weights = compute_causal_neg_weights(obs_ch39_px).to(device=lg_f.device, dtype=torch.float32)
         if weights.numel() > 0:
@@ -189,6 +195,9 @@ class VagabondVerbatimLoss(nn.Module):
 
         pos_mask = (tg_safe > 0.5).to(dtype=torch.float32)
         neg_mask = 1.0 - pos_mask
+        if vm is not None:
+            pos_mask = pos_mask * vm
+            neg_mask = neg_mask * vm
 
         if tsdf_target is not None:
             t_tsdf = torch.nan_to_num(
@@ -207,7 +216,8 @@ class VagabondVerbatimLoss(nn.Module):
         # 1. Unified BCE + causal hard-negative suppression around universal Bayes gauge
         bce = F.binary_cross_entropy_with_logits(lg_clamped, tg_safe, reduction="none")
         neg_hinge = F.softplus(1.4 * (lg_clamped + 0.8)) ** 2
-        total = ((self.pos_weight * pos_mask + neg_w) * bce + 0.14 * w_map * neg_w * neg_hinge).mean()
+        per_px = (self.pos_weight * pos_mask + neg_w) * bce + 0.14 * w_map * neg_w * neg_hinge
+        total = per_px.sum() / vm.sum().clamp_min(1.0) if vm is not None else per_px.mean()
 
         # 2. Single-line global partition ranking surrogate (zero branching, O(N))
         p_part = (F.softplus(-1.2 * (lg_clamped - 1.0)) * pos_mask).sum() / pos_mask.sum().clamp_min(1.0)

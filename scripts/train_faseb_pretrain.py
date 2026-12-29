@@ -202,7 +202,8 @@ def _predict_dual(
     *,
     batch_size: int = 64,
     ctrl_mode: str = "none",
-    use_bf16: bool = False,
+    use_amp: bool = False,
+    amp_dtype: torch.dtype = torch.float16,
 ) -> np.ndarray:
     model.eval()
     out_p = np.zeros((len(x_arr), x_arr.shape[2], x_arr.shape[3]), dtype=np.float32)
@@ -213,7 +214,7 @@ def _predict_dual(
             fx = xb[:, FIRE_CH]
             ex = _apply_exog_ctrl(xb[:, EXOG_CH], ctrl_mode, seed=1337 + s)
             mv = meta_base.unsqueeze(0).expand(len(xb), -1)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_amp):
                 o = model(fx, ex, mv)
             out_p[s : s + len(xb)] = torch.sigmoid(o["logits_b"][:, 0].float()).cpu().numpy()
     return out_p
@@ -237,7 +238,11 @@ def main(argv: list[str] | None = None) -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     timer = ChunkTimer(max_wall_sec=args.max_chunk_sec)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    use_bf16 = dev.type == "cuda" and torch.cuda.get_device_capability(dev)[0] >= 8
+    use_cuda = dev.type == "cuda"
+    use_bf16 = use_cuda and torch.cuda.get_device_capability(dev)[0] >= 8
+    use_fp16 = use_cuda and not use_bf16
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=use_fp16)
 
     sp = (
         _build_synthetic_split()
@@ -281,40 +286,57 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[FaseB Chunk] stopping cleanly before ep={ep} (remaining={timer.remaining_sec():.0f}s)", flush=True)
             break
         model.train()
-        perm = rng.permutation(len(sp["x_tr"]))
+        # Block-shuffled reads prevent 4 KB random SSD page-fault thrashing on 7.2 GB memmap.
+        n_tr = len(sp["x_tr"])
+        blk = 4096
+        blk_starts = rng.permutation(np.arange(0, n_tr, blk))
         ep_loss, n_s = 0.0, 0
-        for s in range(0, len(perm), args.batch_size):
-            bi = perm[s : s + args.batch_size]
-            if len(bi) < 4:
-                continue
-            xb = torch.from_numpy(np.asarray(sp["x_tr"][bi], dtype=np.float32)).to(dev)
-            yb = torch.from_numpy(np.asarray(sp["y_tr"][bi, None], dtype=np.float32)).to(dev)
-            vb = torch.from_numpy(np.asarray(sp["v_tr"][bi, None], dtype=np.float32)).to(dev)
-            unb = (xb[:, 0:1] < 0.5).float() * vb
-            obs_px = xb[:, 0].sum(dim=(-2, -1))
-            fx, ex = xb[:, FIRE_CH], xb[:, EXOG_CH]
-            mv = meta_base.unsqueeze(0).expand(len(xb), -1)
+        for b0 in blk_starts:
+            b1 = min(n_tr, int(b0) + blk)
+            x_blk = np.asarray(sp["x_tr"][int(b0) : b1])
+            y_blk = np.asarray(sp["y_tr"][int(b0) : b1])
+            v_blk = np.asarray(sp["v_tr"][int(b0) : b1])
+            inner = rng.permutation(len(x_blk))
+            for s in range(0, len(inner), args.batch_size):
+                bi = inner[s : s + args.batch_size]
+                if len(bi) < 4:
+                    continue
+                xb = torch.from_numpy(x_blk[bi].astype(np.float32, copy=False)).to(dev, non_blocking=use_cuda)
+                yb = torch.from_numpy(y_blk[bi, None].astype(np.float32, copy=False)).to(dev, non_blocking=use_cuda)
+                vb = torch.from_numpy(v_blk[bi, None].astype(np.float32, copy=False)).to(dev, non_blocking=use_cuda)
+                unb = (xb[:, 0:1] < 0.5).float() * vb
+                obs_px = xb[:, 0].sum(dim=(-2, -1))
+                fx, ex = xb[:, FIRE_CH], xb[:, EXOG_CH]
+                mv = meta_base.unsqueeze(0).expand(len(xb), -1)
 
-            opt.zero_grad(set_to_none=True)
-            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
-                out = model(fx, ex, mv)
+                opt.zero_grad(set_to_none=True)
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
+                    out = model(fx, ex, mv)
+                # Compute losses strictly in FP32 for numerical parity across FP16/BF16 AMP.
                 if isinstance(crit_b, VagabondVerbatimLoss):
-                    loss_b = crit_b(out["logits_b"], yb, obs_ch39_px=obs_px)
+                    loss_b = crit_b(out["logits_b"].float(), yb, obs_ch39_px=obs_px, valid_mask=unb)
                 else:
-                    loss_b = crit_b(out["logits_b"], yb, unb, obs_ch39_px=obs_px)
+                    loss_b = crit_b(out["logits_b"].float(), yb, unb, obs_ch39_px=obs_px)
                 # Head A decoupled hurdle alignment (zero gradient back to exogenous/Eikonal speed).
                 loss_h = (F.binary_cross_entropy_with_logits(out["hurdle_logit"].float(), yb, reduction="none") * unb).sum() / unb.sum().clamp_min(1.0)
                 loss = loss_b + 0.15 * loss_h
-            if not torch.isfinite(loss):
-                continue
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
-            opt.step()
-            ep_loss += float(loss.item())
-            n_s += 1
+                if not torch.isfinite(loss):
+                    continue
+                if use_fp16:
+                    scaler.scale(loss).backward()
+                    scaler.unscale_(opt)
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    scaler.step(opt)
+                    scaler.update()
+                else:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+                ep_loss += float(loss.item())
+                n_s += 1
         sched.step()
 
-        vp = _predict_dual(model, sp["x_va"], sp["meta_vec"], dev, batch_size=max(8, args.batch_size), use_bf16=use_bf16)
+        vp = _predict_dual(model, sp["x_va"], sp["meta_vec"], dev, batch_size=max(8, args.batch_size), use_amp=use_cuda, amp_dtype=amp_dtype)
         vm = _eval_batch_metrics(vp, sp["y_va"], unb_va)
         ckpt_info = ckpt_mgr.save_epoch(
             epoch=ep,
@@ -346,9 +368,9 @@ def main(argv: list[str] | None = None) -> int:
         best_sha = str(ckpt_mgr.manifest["best"]["sha256"]) if ckpt_mgr.manifest.get("best") else None
         payload = ckpt_mgr._verify_and_load(ckpt_mgr.best_path, best_sha, dev)
         model.load_state_dict(payload["model_state"], strict=True)
-        m_none = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="none", use_bf16=use_bf16), sp["y_te"], unb_te)
-        m_const = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="constant", use_bf16=use_bf16), sp["y_te"], unb_te)
-        m_shuf = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="shuffled", use_bf16=use_bf16), sp["y_te"], unb_te)
+        m_none = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="none", use_amp=use_cuda, amp_dtype=amp_dtype), sp["y_te"], unb_te)
+        m_const = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="constant", use_amp=use_cuda, amp_dtype=amp_dtype), sp["y_te"], unb_te)
+        m_shuf = _eval_batch_metrics(_predict_dual(model, sp["x_te"], sp["meta_vec"], dev, ctrl_mode="shuffled", use_amp=use_cuda, amp_dtype=amp_dtype), sp["y_te"], unb_te)
         summary["ood_2023"] = {
             "none": m_none,
             "constant": m_const,
