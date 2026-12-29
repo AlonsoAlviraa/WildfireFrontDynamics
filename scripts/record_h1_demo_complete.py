@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -90,9 +89,7 @@ def _is_real_value(value: str | None) -> bool:
         return False
     if _PLACEHOLDER_RE.match(v_clean):
         return False
-    if v_clean.lower() in {"_", "-", "—", "–", "...", "…"}:
-        return False
-    return True
+    return v_clean.lower() not in {"_", "-", "—", "–", "...", "…"}
 
 
 def _looks_like_date(value: str) -> bool:

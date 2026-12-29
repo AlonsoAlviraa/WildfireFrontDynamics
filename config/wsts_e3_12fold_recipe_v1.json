@@ -1,0 +1,78 @@
+{
+  "schema": "wfd_track2_e3_12fold_recipe_v1",
+  "created_utc": "2026-12-29T21:05:00Z",
+  "description": "Locked Track 2 E3-Vagabond-Verbatim 12-fold LOYO 3-backbone recipe (strictly disjoint from frozen E1).",
+  "members": [
+    {
+      "slug": "m_caformer_s18_verb",
+      "backbone": "caformer_s18.sail_in22k_ft_in1k",
+      "feature_subset": "all",
+      "drop_path_rate": 0.1,
+      "seed": 42
+    },
+    {
+      "slug": "m_convnext_tiny_verb",
+      "backbone": "convnext_tiny.fb_in22k_ft_in1k",
+      "feature_subset": "all",
+      "drop_path_rate": 0.1,
+      "seed": 42
+    },
+    {
+      "slug": "m_resnet34d_verb",
+      "backbone": "resnet34d",
+      "feature_subset": "all",
+      "drop_path_rate": 0.1,
+      "seed": 42
+    }
+  ],
+  "hyperparameters": {
+    "rollout_steps": 1,
+    "rollout_weight": 0.0,
+    "loss_mode": "vagabond_verbatim",
+    "bce_pos_weight": 10.0,
+    "soft_dice_weight": 0.0,
+    "tsdf_weight": 0.02,
+    "size_pivot_pixels": 150.0,
+    "min_sample_weight": 0.85,
+    "max_sample_weight": 1.35,
+    "epochs": 16,
+    "batch_size": 16,
+    "lr": 0.0003,
+    "encoder_lr_mult": 0.5,
+    "ema_decay": 0.995,
+    "eval_start": 16,
+    "eval_every": 4,
+    "attention_heads": 16,
+    "full_res_env_channels": 24,
+    "pretrained": true
+  },
+  "evaluation": {
+    "tile_overlap": 0.5,
+    "tta_views": 4,
+    "tile_batch_size": 48,
+    "single_pass_val": true,
+    "skip_oof_cal": true,
+    "min_member_weight": 0.15,
+    "calibration": "val_only_size_stratified_affine_platt_sm_ef1"
+  },
+  "fold0_dev_gate_receipts": {
+    "e3_vagabond_v1": {
+      "source": "outputs/track2_e3_vagabond_f0_dev/track2_e3_vagabond_f0_dev/E3_VAGABOND_F0_SUMMARY.json",
+      "val_year": 2020,
+      "val_ap_ens": 0.5078132646964433,
+      "val_area_ratio_sm_ef1": 1.0469885773624092,
+      "val_ece_platt": 0.00025671272584582965,
+      "test_evaluated": false
+    },
+    "e3_vagabond_v2": {
+      "source": "outputs/track2_e3_vagabond_v2_f0_dev/track2_e3_vagabond_v2_f0_dev/E3_VAGABOND_V2_F0_SUMMARY.json",
+      "val_year": 2020,
+      "caformer_s18_verb_solo_ap": 0.5006668984714062,
+      "caformer_s18_verb_ar_raw_05": 0.9719626168224299,
+      "resnet34d_vag_ap": 0.4889265772841805,
+      "val_ap_ens": 0.5075561256682408,
+      "val_ece_platt": 0.0002949591827274776,
+      "test_evaluated": false
+    }
+  }
+}

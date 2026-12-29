@@ -11,10 +11,11 @@ Honesty rails:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any
 
 # Cardinal / intercardinal → meteorological *from* degrees
 _CARDINAL_FROM_DEG: dict[str, float] = {
@@ -128,7 +129,7 @@ class WeatherScenario:
         return d
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> "WeatherScenario":
+    def from_dict(cls, data: Mapping[str, Any]) -> WeatherScenario:
         notes = data.get("notes") or []
         if isinstance(notes, str):
             notes = [notes]
@@ -267,7 +268,7 @@ def scenario_from_cli_args(
         wind_from_deg=wind_from_deg,
         dead_fmc_pct=dead_fmc_pct,
         source=source,
-        as_of=datetime.now(timezone.utc).isoformat(),
+        as_of=datetime.now(UTC).isoformat(),
         notes=list(notes or ["from_cli_args"]),
         fire_id=fire_id,
     )

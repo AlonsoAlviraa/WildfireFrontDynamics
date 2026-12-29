@@ -10,8 +10,9 @@ Honesty: landcover→fuel is an engineering crosswalk, not field inventory.
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -316,7 +317,7 @@ def sector_fuel_summary_from_grid(
     buckets: dict[str, list[str]] = {"head": [], "flank": [], "rear": []}
     flat_ids = grid.ravel()
     flat_lab = labels.ravel()
-    for fid, lab in zip(flat_ids.tolist(), flat_lab.tolist()):
+    for fid, lab in zip(flat_ids.tolist(), flat_lab.tolist(), strict=False):
         buckets[str(lab)].append(str(fid))
 
     notes: list[str] = [

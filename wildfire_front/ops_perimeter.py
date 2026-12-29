@@ -273,7 +273,7 @@ def _rings_from_placemark(pm: ET.Element) -> list[list[tuple[float, float]]]:
 
 def _close_ring(pts: list[tuple[float, float]]) -> tuple[tuple[float, float], ...]:
     if not pts:
-        return tuple()
+        return ()
     out = list(pts)
     if out[0] != out[-1]:
         out.append(out[0])

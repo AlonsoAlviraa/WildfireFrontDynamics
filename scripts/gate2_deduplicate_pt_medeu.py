@@ -15,7 +15,7 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from sklearn.model_selection import StratifiedGroupKFold
 
 def _parse_utc(ts: str) -> datetime:
     dt = datetime.fromisoformat(str(ts).strip().replace("Z", "+00:00"))
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
 
 
 def _load_records(path: Path, source_tag: str) -> list[dict[str, Any]]:

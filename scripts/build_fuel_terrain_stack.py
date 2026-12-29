@@ -20,14 +20,13 @@ if str(ROOT) not in sys.path:
 
 from wildfire_front.fuel.calibration import (  # noqa: E402
     CalibrationRefusedError,
-    fit_sector_scale_factors,
-    save_recipe,
 )
 from wildfire_front.fuel.dem import (  # noqa: E402
     TOBARRA_BBOX_WGS84,
     DemUnavailableError,
     resolve_dem,
 )
+
 # TOBARRA_BBOX also used for envelope origin
 from wildfire_front.fuel.hybrid import hybrid_ros_prior  # noqa: E402
 from wildfire_front.fuel.rothermel_lite import (  # noqa: E402

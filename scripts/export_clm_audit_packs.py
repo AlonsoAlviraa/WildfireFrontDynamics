@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if named_no_use:
                 # Document why, but do not list as a usable pack file.
-                note_path = out_dir / "NO_USE.md"
+                out_dir / "NO_USE.md"
                 out_dir.mkdir(parents=True, exist_ok=True)
                 continue
         json_path, _md = write_pack(pack, out_dir)

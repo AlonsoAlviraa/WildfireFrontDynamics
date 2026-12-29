@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 
-from .models import FUEL_CATALOG, FuelModel, get_fuel
+from .models import FuelModel, get_fuel
 from .terrain import slope_factor_phi_s, upslope_alignment
 
 _ROS_CAP = 120.0

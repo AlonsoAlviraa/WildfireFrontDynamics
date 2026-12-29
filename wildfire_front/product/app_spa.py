@@ -33,7 +33,6 @@ from wildfire_front.product.operator_ux import (
     ROLE_PLAYBOOKS,
     build_operator_brief,
 )
-from wildfire_front.product.teach_path import ssot_field_ops_fusion
 from wildfire_front.product.plain_language import build_plain_language_payload
 from wildfire_front.product.policy import field_ops_ml_live_fusion_rail
 from wildfire_front.product.spa_honesty_ui import (
@@ -45,6 +44,7 @@ from wildfire_front.product.spa_honesty_ui import (
     load_vv_scorecard_surface,
     load_weakness_board_surface,
 )
+from wildfire_front.product.teach_path import ssot_field_ops_fusion
 
 SCHEMA = "wfd_product_app_v1"
 DEFAULT_OUTPUT = Path("outputs") / "app"

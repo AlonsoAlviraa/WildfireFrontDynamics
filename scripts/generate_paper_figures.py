@@ -139,7 +139,7 @@ def make_fig_wsts_progression_and_controls() -> None:
     ax1.axhline(float(camp["sota_12fold_target_ap"]), color=C_RED, linestyle="--", linewidth=1.2, zorder=2,
                 label=f"12-Fold SOTA Target ({camp['sota_12fold_target_ap']:.3f})")
 
-    for b, v in list(zip(bars, vals_val)) + list(zip(bars_t, test_vals)):
+    for b, v in list(zip(bars, vals_val, strict=False)) + list(zip(bars_t, test_vals, strict=False)):
         ax1.text(
             b.get_x() + b.get_width() / 2.0,
             v + 0.009,
@@ -189,7 +189,7 @@ def make_fig_wsts_progression_and_controls() -> None:
     hbars = ax2.barh(y_pos, deltas_bp, height=0.52, color=bar_cols, edgecolor="#1E293B", linewidth=0.5, zorder=3)
     ax2.axvline(0.0, color="#0F172A", linewidth=0.9, zorder=2)
 
-    for b, dv in zip(hbars, deltas_bp):
+    for b, dv in zip(hbars, deltas_bp, strict=False):
         ax2.text(
             dv - 0.25,
             b.get_y() + b.get_height() / 2.0,
@@ -267,7 +267,7 @@ def make_fig_hourly_gofer_elmfire() -> None:
         ("dormant6_1h_val_v1 (VAL, ALL GATES PASS)", d6_val, C_TEAL, ""),
     ]
     offsets = np.linspace(-2 * w, 2 * w, len(series))
-    for off, (name, vals, col, hat) in zip(offsets, series):
+    for off, (name, vals, col, hat) in zip(offsets, series, strict=False):
         bars = ax1.bar(
             hours + off,
             vals,
@@ -280,7 +280,7 @@ def make_fig_hourly_gofer_elmfire() -> None:
             zorder=3,
         )
         if name.startswith("dormant6"):
-            for idx_h, (b, v) in enumerate(zip(bars, vals)):
+            for idx_h, (b, v) in enumerate(zip(bars, vals, strict=False)):
                 ax1.text(
                     b.get_x() + b.get_width() / 2.0,
                     v + 0.0028,
@@ -324,7 +324,7 @@ def make_fig_hourly_gofer_elmfire() -> None:
         label="Observed / Persistence (0 ha)",
         zorder=3,
     )
-    for b, area_v, mae_v in zip(b_elm, fp_ha, bnd_m):
+    for b, area_v, mae_v in zip(b_elm, fp_ha, bnd_m, strict=False):
         ax2.text(
             b.get_x() + b.get_width() / 2.0,
             area_v + 6.0,
@@ -378,7 +378,7 @@ def make_fig_clm_operational_geacam() -> None:
         "area_shrink": (C_RED, "v", 62, "ABSTAIN: Remap Shrink (-215.1 ha)"),
     }
     seen_lbl: set[str] = set()
-    for th, ar, rg in zip(t_hrs, areas, regimes):
+    for th, ar, rg in zip(t_hrs, areas, regimes, strict=False):
         col, mk, sz, lbl = regime_styles.get(rg, (C_SLATE, "o", 36, rg))
         ax1.scatter(
             [th],
@@ -425,7 +425,7 @@ def make_fig_clm_operational_geacam() -> None:
     ax2.bar(xf - bw / 2, copy_iou, width=bw, color=C_LIGHT, edgecolor="#334155", linewidth=0.5, label="Copy Baseline IoU", zorder=3)
     bm = ax2.bar(xf + bw / 2, mod_iou, width=bw, color=C_TEAL, edgecolor="#0F172A", linewidth=0.5, label="WFD Thermal LOFO Model", zorder=3)
 
-    for b, c_v, m_v, d_v in zip(bm, copy_iou, mod_iou, deltas):
+    for b, _c_v, m_v, d_v in zip(bm, copy_iou, mod_iou, deltas, strict=False):
         ax2.text(
             b.get_x() + b.get_width() / 2.0,
             m_v + 0.018,
@@ -476,9 +476,9 @@ def make_fig_dual_scorecard_cems() -> None:
     b2 = ax1.barh(y + bh / 2, dual_s, height=bh, color=C_BLUE, edgecolor="#0F172A", linewidth=0.5,
                   label=f"Dual Ops + Open ({sc['score_dual_weighted']:.1f}/100)")
 
-    for bar, v in zip(b1, clm_s):
+    for bar, v in zip(b1, clm_s, strict=False):
         ax1.text(v + 1.5, bar.get_y() + bar.get_height() / 2, f"{int(v)}", va="center", ha="left", fontsize=6.8, color="#475569")
-    for bar, v in zip(b2, dual_s):
+    for bar, v in zip(b2, dual_s, strict=False):
         ax1.text(v + 1.5, bar.get_y() + bar.get_height() / 2, f"{int(v)}", va="center", ha="left", fontsize=6.9, fontweight="bold", color=C_BLUE)
 
     ax1.set_yticks(y)
@@ -524,7 +524,7 @@ def make_fig_dual_scorecard_cems() -> None:
     ax2.set_xlabel("Burned / Active Footprint (hectares, log scale)")
     ax2.set_title("(b) Iberian Operational & Open Corpus Scale (39 ha -> 29,000 ha)")
 
-    for b, v in zip(bars_i, vals_ha):
+    for b, v in zip(bars_i, vals_ha, strict=False):
         ax2.text(v * 1.12, b.get_y() + b.get_height() / 2, f"{v:,.0f} ha", va="center", ha="left", fontsize=6.6)
 
     from matplotlib.patches import Patch

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -292,7 +293,7 @@ def physics_only_sector_ros_samples(
     wind_factors: Sequence[float] = (0.8, 1.0, 1.2),
     fmc_deltas_pct: Sequence[float] = (-2.0, 0.0, 2.0),
 ) -> list[dict[str, float]]:
-    from .calibration import apply_calibration, load_recipe, CalibrationRecipe
+    from .calibration import CalibrationRecipe, apply_calibration, load_recipe
     from .rothermel_lite import estimate_sector_ros_physics
 
     recipe = calibration_recipe
@@ -370,9 +371,8 @@ def attach_ensemble_to_envelopes(
             if radii:
                 pct = _percentiles(radii)
                 hy[f"{sector}_radius_m"] = pct
-                if abs(pct["p90"] - pct["p10"]) < 1e-6:
-                    if sector not in locked:
-                        locked.append(sector)
+                if abs(pct["p90"] - pct["p10"]) < 1e-6 and sector not in locked:
+                    locked.append(sector)
         env["ensemble"] = hy
 
         if physics_samples:

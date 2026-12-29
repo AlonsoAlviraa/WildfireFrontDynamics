@@ -8,13 +8,15 @@ Network is **never** used unless ``allow_download=True``.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any
 
 import numpy as np
 
@@ -353,7 +355,7 @@ def download_glo30_window(
         "tiles": tiles,
         "hrefs": hrefs,
         "sha256": product.sha256,
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
+        "fetched_at": datetime.now(UTC).isoformat(),
         "cache_path": str(cache_path.resolve()),
     }
     (cache_path.parent / "dem_manifest.json").write_text(
@@ -441,10 +443,8 @@ def resolve_dem(
             prod.source = "copernicus_glo30"
             prod.cache_path = str(cp.resolve())
             prod.notes.append("resolved_from_cache")
-            try:
+            with contextlib.suppress(OSError):
                 prod.sha256 = _sha256_file(cp)
-            except OSError:
-                pass
             return prod
         reasons.append(f"cache_missing:{cp}")
 

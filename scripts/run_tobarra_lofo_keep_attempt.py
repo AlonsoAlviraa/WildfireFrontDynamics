@@ -50,14 +50,15 @@ from wildfire_front.ml.product_facade import (  # noqa: E402
     TOBARRA_FIRE_ID,
     assert_lab_rails,
 )
+from wildfire_front.ml.w3_signal import (  # noqa: E402
+    assert_tobarra_keep_reopen_forbidden,
+    tobarra_keep_seal,
+)
+
 from wildfire_front.ml.protocol_rails import (  # noqa: E402
     FORBIDDEN_THRASH_PATHS,
     MULTI_FIRE_HONESTY,
     default_dual_product_rails,
-)
-from wildfire_front.ml.w3_signal import (  # noqa: E402
-    assert_tobarra_keep_reopen_forbidden,
-    tobarra_keep_seal,
 )
 
 FOLD = TOBARRA_FIRE_ID  # tobarra_20240802
@@ -264,9 +265,9 @@ def _render_md(payload: dict[str, Any]) -> str:
     h = payload.get("historical") or {}
     return f"""# Tobarra LOFO KEEP attempt (**DEPRECATED / SEALED**)
 
-**UTC:** {payload.get("created_utc")}  
-**Status:** **deprecated_thrash_sealed**  
-**Label:** **lab / research_open only**  
+**UTC:** {payload.get("created_utc")}
+**Status:** **deprecated_thrash_sealed**
+**Label:** **lab / research_open only**
 **Fold:** `{FOLD}`
 
 ## Rails (unchanged product policy)

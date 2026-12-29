@@ -223,7 +223,7 @@ def discover_open_if_ids(root: Path) -> list[str]:
 
 def discover_fire_ids(root: Path, anchors: dict[str, Any]) -> list[str]:
     ids: list[str] = []
-    for fid in anchors.keys():
+    for fid in anchors:
         if fid not in ids:
             ids.append(str(fid))
     for fid in process_one_fire_ids():
@@ -401,7 +401,7 @@ def inventory_fire(root: Path, fire_id: str) -> dict[str, Any]:
             size = path.stat().st_size
         except OSError:
             continue
-        fingerprint_src.update(f"{_rel(path, root)}\t{size}\n".encode("utf-8"))
+        fingerprint_src.update(f"{_rel(path, root)}\t{size}\n".encode())
 
     manifest_hashes: dict[str, str] = {}
     for tree in trees:
@@ -559,9 +559,7 @@ def classify_row(
             status = "inventory_only"
     elif anchor_status == "confirmed" and h["H1"] == 1:
         status = "confirmed"
-    elif anchor_status == "confirmed" and h["H1"] == 0:
-        status = "pending_external"
-    elif anchor_status == "pending_external":
+    elif anchor_status == "confirmed" and h["H1"] == 0 or anchor_status == "pending_external":
         status = "pending_external"
     elif pack_kind == "open_proxy":
         status = "inventory_only"
@@ -730,10 +728,7 @@ def build_board(
     doc = load_anchors(anchors_path)
     anchors = doc["anchors"]
     stable = set(process_one_fire_ids()) | set(anchors.keys()) | set(OPEN_PROXY_IDS)
-    if fire_ids is None:
-        selected = discover_fire_ids(root, anchors)
-    else:
-        selected = list(fire_ids)
+    selected = discover_fire_ids(root, anchors) if fire_ids is None else list(fire_ids)
     rows = [score_fire(root, fid, anchors=anchors, stable_ids=stable) for fid in selected]
     by_id = {row["fire_id"]: row for row in rows}
     tobarra_inv = None

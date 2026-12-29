@@ -43,9 +43,7 @@ def _has_cite(row: dict[str, Any]) -> bool:
     ok, _reasons = can_promote_to_confirmed(row)
     if not ok:
         return False
-    if _h1_zero(row):
-        return False
-    return True
+    return not _h1_zero(row)
 
 
 def evaluate_anchors(doc: dict[str, Any]) -> tuple[int, str]:

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any  # noqa: TC003 — used at runtime in annotations
 
@@ -27,7 +27,7 @@ class FuelTerrainStack:
 
     fire_id: str
     protocol: str = "fuel_terrain_stack_v1"
-    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     bbox_wgs84: list[float] | None = None  # [west, south, east, north]
     cell_size_m: float = 25.0
     n_rows: int = 0

@@ -94,7 +94,7 @@ def build_invite_md(*, when_hint: str, fusion: str | None = None) -> str:
     )
     return f"""# Invitación calendario — Demo WFD 12 min (H1 / GO_Q)
 
-> **Copia/pega a Google Calendar / Outlook.**  
+> **Copia/pega a Google Calendar / Outlook.**
 > **Eng no cierra GO_Q** — al terminar, rellenar acta real y:
 
 ```powershell
@@ -125,7 +125,7 @@ WildfireFrontDynamics — demo decisión 12 min (HITL, fusion {rail})
 | 9–11 | Pack third-party + replay |
 | 11–12 | Límites + ask · acta |
 
-Detalle: `{_rel(CHEATSHEET)}`  
+Detalle: `{_rel(CHEATSHEET)}`
 Runbook: `{_rel(RUNBOOK)}`
 
 ## Setup 30 s (presentador)
@@ -137,14 +137,14 @@ python -m wildfire_front operator checklist
 ```
 
 ## Kill list verbal (obligatorio)
-- No ROS inventado  
-- {kill_fusion}  
-- No vender Tobarra LOFO ~0.48 como producto de campo  
+- No ROS inventado
+- {kill_fusion}
+- No vender Tobarra LOFO ~0.48 como producto de campo
 - No “apagamos incendios con IA”
 
 ## Después de la call
-1. Acta firmada: `docs/actas/ACTA_DEMO_YYYYMMDD_<org>.md` (no PENDING)  
-2. `python scripts/record_h1_demo_complete.py --acta <acta>` → exit 0 cierra M3.2/GO_Q en status JSON  
+1. Acta firmada: `docs/actas/ACTA_DEMO_YYYYMMDD_<org>.md` (no PENDING)
+2. `python scripts/record_h1_demo_complete.py --acta <acta>` → exit 0 cierra M3.2/GO_Q en status JSON
 3. Si exit 2: campos vacíos / placeholder — **no se muta status** (correcto)
 
 ## Estado eng pre-call
