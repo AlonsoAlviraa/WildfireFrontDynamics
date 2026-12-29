@@ -1,0 +1,78 @@
+{
+  "schema": "wfd_release_manifest_v1",
+  "created_utc": "2026-12-29T21:10:00Z",
+  "branch": "feat/colab-physics-ml-breakthrough-202612",
+  "governance": {
+    "ops_ros_ne_ml_iou": true,
+    "go_q": "partial",
+    "go_mes_plus": false,
+    "not_tactical_dispatch": true,
+    "frozen_e1_untouched": true
+  },
+  "sealed_holdouts": {
+    "WSTS_FOLD0_2021_DEV": {
+      "evaluated_in_dev": false
+    },
+    "GOFER_2021": {
+      "evaluated_in_dev": false
+    },
+    "PT_FIRESPRD_2024": {
+      "evaluated_in_dev": false
+    },
+    "RCDA": {
+      "evaluated_in_dev": false
+    },
+    "ABOVE_AK": {
+      "evaluated_in_dev": false
+    }
+  },
+  "remote_checkpoints": {
+    "faseb_stage1_best": {
+      "kaggle_dataset": "alonsoalvira/wfd-faseb-ckpts-v1",
+      "file": "best.pt",
+      "epoch": 8,
+      "val_ap_2022": 0.25628,
+      "ood_2023_ap": 0.164338,
+      "ood_2023_causal_pass": true,
+      "sha256": "ebbc13653d371f405bea1d8cec07ea79ac9f39f7f68cdd2bb0e9ec54f17090a2"
+    }
+  },
+  "artifacts": [
+    {
+      "path": "config/wsts_e2_12fold_recipe_v1.json",
+      "sha256": "0191702f038bd54cba612c8782e933036de1c3d45f4145c0b5c23797e5840d00"
+    },
+    {
+      "path": "config/wsts_e3_12fold_recipe_v1.json",
+      "sha256": "a2c023b9e451a5de3e15ae02b63ede377ba2e610f88527018ed5ab6ef7b7922a"
+    },
+    {
+      "path": "outputs/track2_12fold_e2/CAMPAIGN_12FOLD_E2_SUMMARY.json",
+      "sha256": "872a5181f08c2311246d3edadd617e437bee4aa82b216f547ee0a196f47a7870"
+    },
+    {
+      "path": "outputs/track2_e3_vagabond_f0_dev/track2_e3_vagabond_f0_dev/E3_VAGABOND_F0_SUMMARY.json",
+      "sha256": "572ab1670cc33718c2b75048d3e938779832aabe1cbf46eae95b371fb7daa69c"
+    },
+    {
+      "path": "outputs/track2_e3_vagabond_v2_f0_dev/track2_e3_vagabond_v2_f0_dev/E3_VAGABOND_V2_F0_SUMMARY.json",
+      "sha256": "a07c3f17c5ed0354d1fbfccee0427828476a099f8d99b9c5311188969b1a10ab"
+    },
+    {
+      "path": "outputs/pyrostack_8yr_clean_v2/pyrostack_8yr_clean_out/PYROSTACK_8YR_CLEAN_SUMMARY.json",
+      "sha256": "a5e3bde6ebe4f1c3635cff396ba327e51629d08eb443446b5c8e247154b2435e"
+    },
+    {
+      "path": "outputs/faseb_pretrain_v2/FASEB_PRETRAIN_SUMMARY.json",
+      "sha256": "e3142b695bf50642818c66948a28faf3f903b4b95bad226e3fecfdcbc086f1e4"
+    },
+    {
+      "path": "outputs/track3_iter10_brier_break/track3_iter10_brier_break/ITER10_TRACK3_SUMMARY.json",
+      "sha256": "d6f67af818b71ee9d05d531f27d8714307f16bd5d3f8c4dc696fff1147f74dd4"
+    },
+    {
+      "path": "outputs/track3_crc_smooth/TRACK3_CRC_SMOOTH_OOF_SUMMARY.json",
+      "sha256": "083e8d5cda8e4c45af4c509a47a078e2fbdc36cdf627131fa22bff7a9fc93be9"
+    }
+  ]
+}

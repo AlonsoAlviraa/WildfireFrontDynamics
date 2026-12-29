@@ -108,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     fold_params: list[dict[str, Any]] = []
 
     for f in range(args.k_folds):
-        tr = (sample_folds != f) & fcer_mask[:, None, None].any(axis=(1, 2))
+        tr = (sample_folds != f) & fcer_mask.any(axis=(1, 2))
         te = sample_folds == f
         tr_m = tr[:, None, None] & fcer_mask
         params = fit_smooth_pixel_recalibrator(z_ens[tr_m], u_comb[tr_m], targets[tr_m], seed=args.seed + f)
