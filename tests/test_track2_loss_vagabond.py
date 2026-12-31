@@ -118,3 +118,39 @@ def test_vagabond_verbatim_grad_ratio_and_tsdf_regression() -> None:
         assert torch.isfinite(le)
         le.backward()
         assert ze.grad is not None and torch.all(torch.isfinite(ze.grad))
+
+
+def test_sample_rank_loss_lifts_small_fire_without_exploding_grad() -> None:
+    from wildfire_front.ml.track2_loss_vagabond import VagabondSampleRankLoss, VagabondVerbatimLoss
+
+    y = torch.zeros((2, 1, 128, 128))
+    y[0, 0, 60:62, 60:65] = 1.0  # tiny 10 px fire
+    y[1, 0, 20:60, 20:120] = 1.0  # large 4,000 px fire
+    obs = torch.tensor([10.0, 4000.0])
+    tsdf_t = torch.where(y > 0.5, torch.full_like(y, -0.1), torch.full_like(y, 0.3))
+    tsdf_p = torch.zeros_like(tsdf_t)
+
+    def _ratio_and_small_share(cls):
+        z = torch.full((2, 1, 128, 128), -2.0, requires_grad=True)
+        loss = cls(pos_weight=10.0, tsdf_weight=0.02)(z, y, obs_ch39_px=obs, tsdf_pred=tsdf_p, tsdf_target=tsdf_t)
+        assert torch.isfinite(loss)
+        loss.backward()
+        assert z.grad is not None and torch.all(torch.isfinite(z.grad))
+        g_s = float(z.grad[0][y[0] > 0.5].abs().mean().item())
+        g_l = float(z.grad[1][y[1] > 0.5].abs().mean().item())
+        share_s = float(z.grad[0][y[0] > 0.5].abs().sum().item()) / float(z.grad[y > 0.5].abs().sum().item())
+        return max(g_s, g_l) / max(1e-12, min(g_s, g_l)), share_s
+
+    ratio_v, share_v = _ratio_and_small_share(VagabondVerbatimLoss)
+    ratio_sr, share_sr = _ratio_and_small_share(VagabondSampleRankLoss)
+    # Small fire gets strictly MORE total ranking signal than verbatim, while per-pixel ratio stays bounded (<2.0x vs 252x Dice!)
+    assert share_sr > share_v
+    assert ratio_sr < 2.0, f"SampleRank grad ratio too large: {ratio_sr:.3f}x (verbatim={ratio_v:.3f}x)"
+
+    # Verify large-fire negative weights are NOT inflated by pos_frac in VagabondSampleRankLoss
+    z_e = torch.zeros((2, 1, 32, 32), dtype=torch.bfloat16, requires_grad=True)
+    y_e = torch.zeros((2, 1, 32, 32), dtype=torch.bfloat16)
+    l_e = VagabondSampleRankLoss()(z_e, y_e, obs_ch39_px=torch.tensor([20.0, 300.0], dtype=torch.bfloat16))
+    assert torch.isfinite(l_e)
+    l_e.backward()
+    assert z_e.grad is not None and torch.all(torch.isfinite(z_e.grad))

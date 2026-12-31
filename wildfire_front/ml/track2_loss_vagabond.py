@@ -236,3 +236,114 @@ class VagabondVerbatimLoss(nn.Module):
             total = total + self.tsdf_weight * (w_norm * sl1_per).sum()
 
         return total
+
+
+class VagabondSampleRankLoss(nn.Module):
+    """E3.1 candidate (additive — does NOT alter VagabondVerbatimLoss): fixes small-fire rank dilution.
+
+    Two targeted changes motivated by real-GPU Fold-04/Fold-10 diagnostics:
+    1. Caps negative halo normalization so large-fire tiles (~40% positive) do not silently
+       amplify negative weights up to 1/(1-pos_frac) = 1.67x (divides by mean of ``halo * vm``
+       rather than ``neg_mask * halo``).
+    2. Replaces pooled-pixel positive ranking with capped per-tile positive averaging
+       (``p_part_i`` weighted across active tiles with mild inverse-root dampening), so a 20 px
+       small fire is no longer drowned 100:1 by a 2,000 px fire in the same batch — while
+       keeping positive BCE weights strictly uniform across fire sizes to preserve AR@0.5 ~ 1.0.
+
+    STATUS: CANDIDATE_UNVERIFIED_ON_GPU (must pass Fold-00 VAL 2020 before any 12-fold promotion).
+    """
+
+    def __init__(
+        self,
+        *,
+        pos_weight: float = 10.0,
+        tsdf_weight: float = 0.02,
+        rank_weight: float = 0.30,
+        sample_rank_mix: float = 0.35,
+        halo_amp: float = 0.45,
+        halo_decay: float = 3.0,
+    ) -> None:
+        super().__init__()
+        self.pos_weight = float(pos_weight)
+        self.tsdf_weight = float(tsdf_weight)
+        self.rank_weight = float(rank_weight)
+        self.sample_rank_mix = max(0.0, min(1.0, float(sample_rank_mix)))
+        self.halo_amp = float(halo_amp)
+        self.halo_decay = float(halo_decay)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        obs_ch39_px: torch.Tensor,
+        *,
+        valid_mask: torch.Tensor | None = None,
+        tsdf_pred: torch.Tensor | None = None,
+        tsdf_target: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        lg_f = logits[:, 0].float() if logits.ndim == 4 else logits.float()
+        tg_f = targets[:, 0].float() if targets.ndim == 4 else targets.float()
+        lg_clamped = torch.nan_to_num(lg_f, nan=0.0, posinf=30.0, neginf=-30.0).clamp(-30.0, 30.0)
+        tg_safe = torch.clamp(torch.nan_to_num(tg_f, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        if valid_mask is not None:
+            vm = valid_mask[:, 0].float() if valid_mask.ndim == 4 else valid_mask.float()
+            vm = torch.clamp(torch.nan_to_num(vm, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+        else:
+            vm = torch.ones_like(tg_safe)
+
+        weights = compute_causal_neg_weights(obs_ch39_px).to(device=lg_f.device, dtype=torch.float32)
+        if weights.numel() > 0:
+            weights = weights / weights.mean().clamp_min(1e-6)
+        w_norm = weights / weights.sum().clamp_min(1e-6)
+        w_map = weights.view(-1, 1, 1)
+
+        pos_mask = (tg_safe > 0.5).to(dtype=torch.float32) * vm
+        neg_mask = (1.0 - (tg_safe > 0.5).to(dtype=torch.float32)) * vm
+
+        if tsdf_target is not None:
+            t_tsdf = torch.nan_to_num(
+                tsdf_target[:, 0].float() if tsdf_target.ndim == 4 else tsdf_target.float(),
+                nan=1.0,
+                posinf=10.0,
+                neginf=-10.0,
+            )
+            halo = 1.0 + self.halo_amp * torch.exp(-self.halo_decay * torch.abs(t_tsdf))
+            # Normalize over ALL valid pixels (never neg_mask alone) to prevent large-fire inflation.
+            halo_denom = (halo * vm).sum(dim=(-2, -1), keepdim=True).clamp_min(1e-6) / vm.sum(
+                dim=(-2, -1), keepdim=True
+            ).clamp_min(1e-6)
+            neg_w = neg_mask * (halo / halo_denom.clamp_min(1e-3))
+        else:
+            t_tsdf = None
+            neg_w = neg_mask
+
+        bce = F.binary_cross_entropy_with_logits(lg_clamped, tg_safe, reduction="none")
+        neg_hinge = F.softplus(1.4 * (lg_clamped + 0.8)) ** 2
+        per_px = (self.pos_weight * pos_mask + neg_w) * bce + 0.14 * w_map * neg_w * neg_hinge
+        total = per_px.sum() / vm.sum().clamp_min(1.0)
+
+        # Blend pooled-pixel positive ranking with tile-balanced positive ranking (bounded!).
+        p_term = F.softplus(-1.2 * (lg_clamped - 1.0)) * pos_mask
+        p_pooled = p_term.sum() / pos_mask.sum().clamp_min(1.0)
+        p_cnt_i = pos_mask.sum(dim=(-2, -1))
+        has_pos = (p_cnt_i > 0.0).float()
+        # Dampened per-tile contribution: count^0.75 lifts small fires smoothly without gradient explosion.
+        p_mean_i = p_term.sum(dim=(-2, -1)) / p_cnt_i.clamp_min(1.0)
+        tile_w = has_pos * torch.clamp(p_cnt_i, min=1.0, max=400.0).pow(0.75)
+        p_sample = (p_mean_i * tile_w).sum() / tile_w.sum().clamp_min(1.0)
+        p_part = (1.0 - self.sample_rank_mix) * p_pooled + self.sample_rank_mix * p_sample
+
+        n_part = (F.softplus(1.6 * (lg_clamped + 1.2)) * neg_w * w_map).sum() / neg_w.sum().clamp_min(1.0)
+        total = total + self.rank_weight * torch.log1p(5.0 * p_part * n_part)
+
+        if tsdf_pred is not None and t_tsdf is not None and self.tsdf_weight > 0.0:
+            p_tsdf = torch.nan_to_num(
+                tsdf_pred[:, 0].float() if tsdf_pred.ndim == 4 else tsdf_pred.float(),
+                nan=0.0,
+                posinf=10.0,
+                neginf=-10.0,
+            )
+            sl1_per = F.smooth_l1_loss(p_tsdf, t_tsdf, reduction="none").mean(dim=(-2, -1))
+            total = total + self.tsdf_weight * (w_norm * sl1_per).sum()
+
+        return total
