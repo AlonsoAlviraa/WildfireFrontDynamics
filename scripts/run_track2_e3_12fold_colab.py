@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -69,29 +70,40 @@ def _with_kaggle_token(tok: str, fn):
         _wipe_creds()
 
 
-def _sync_to_kaggle(tok: str, ds_slug: str, msg: str) -> None:
+def _sync_to_kaggle(tok: str, ds_slug: str, msg: str) -> bool:
     meta = {"title": ds_slug.split("/")[-1], "id": ds_slug, "licenses": [{"name": "other"}]}
     (OUT_ROOT / "dataset-metadata.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 
     def _push(env: dict[str, str]) -> int:
-        r = subprocess.run(
-            ["kaggle", "datasets", "version", "-p", str(OUT_ROOT), "-m", msg, "--dir-mode", "zip"],
-            env=env, capture_output=True, text=True, timeout=180,
-        )
-        if r.returncode == 0:
-            print(f"[KBACKUP] updated {ds_slug}: {msg}", flush=True)
-            return 0
-        rc = subprocess.run(
-            ["kaggle", "datasets", "create", "-p", str(OUT_ROOT), "--dir-mode", "zip"],
-            env=env, capture_output=True, text=True, timeout=180,
-        )
-        print(f"[KBACKUP] create rc={rc.returncode}: {(rc.stdout or rc.stderr).strip()[:200]}", flush=True)
-        return rc.returncode
+        for attempt in (1, 2):
+            r = subprocess.run(
+                ["kaggle", "datasets", "version", "-p", str(OUT_ROOT), "-m", msg, "--dir-mode", "zip"],
+                env=env, capture_output=True, text=True, timeout=240,
+            )
+            if r.returncode == 0:
+                print(f"[KBACKUP] updated {ds_slug}: {msg}", flush=True)
+                return 0
+            rc = subprocess.run(
+                ["kaggle", "datasets", "create", "-p", str(OUT_ROOT), "--dir-mode", "zip"],
+                env=env, capture_output=True, text=True, timeout=240,
+            )
+            if rc.returncode == 0:
+                print(f"[KBACKUP] created {ds_slug}: {msg}", flush=True)
+                return 0
+            print(
+                f"[KBACKUP] attempt={attempt} FAIL slug={ds_slug} ver_rc={r.returncode} create_rc={rc.returncode}\n"
+                f"  ver_out={(r.stdout + r.stderr).strip()[:400]}\n"
+                f"  crt_out={(rc.stdout + rc.stderr).strip()[:400]}",
+                flush=True,
+            )
+            time.sleep(5)
+        return 1
 
     try:
-        _with_kaggle_token(tok, _push)
+        return _with_kaggle_token(tok, _push) == 0
     except Exception as exc:
-        print(f"[KBACKUP] warn (non-fatal): {exc}", flush=True)
+        print(f"[KBACKUP] warn (non-fatal): {type(exc).__name__}: {exc}", flush=True)
+        return False
 
 
 def _setup_repo() -> None:
@@ -164,7 +176,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--shard-name", type=str, default="w1")
     args = ap.parse_args(argv)
     target_folds = [int(x.strip()) for x in args.folds.split(",") if x.strip()]
-    backup_ds = f"alonsoalvira/wfd-t2-e3-12fold-{args.shard_name}"
+    safe_shard = re.sub(r"[^a-z0-9-]+", "-", args.shard_name.lower()).strip("-") or "w1"
+    backup_ds = f"alonsoalvira/wfd-t2-e3-12fold-{safe_shard}"
+    print(f"[Config] folds={target_folds} shard={safe_shard} backup_ds={backup_ds}", flush=True)
 
     t0 = time.perf_counter()
     tok = _read_token_once()
@@ -255,21 +269,33 @@ def main(argv: list[str] | None = None) -> int:
         shutil.rmtree(fold_tmp, ignore_errors=True)
 
         tr = json.loads((ens_out / f"FOLD_{fold_id:02d}_E2_ENSEMBLE_TEST_REPORT.json").read_text(encoding="utf-8"))
-        summary["completed_folds"].append(fold_id)  # type: ignore[union-attr]
-        summary["folds"][f"fold_{fold_id:02d}"] = {  # type: ignore[index]
+        fold_rec = {
+            "fold_id": fold_id,
             "elapsed_sec": round(time.perf_counter() - ft0, 2),
             "test_year": tr["test_year"],
+            "members": tr.get("members"),
+            "selected_weights": tr.get("selected_weights"),
             "tiled128_test_ap": tr["tiled128_test_ap"],
+            "event_macro_ap": tr.get("event_macro_average_precision"),
+            "size_stratified_event_ap": tr.get("size_stratified_event_ap"),
+            "raw_05_f1": tr["raw_05_metrics"]["micro_f1"],
+            "raw_05_iou": tr["raw_05_metrics"]["micro_iou"],
+            "raw_05_ar": tr["raw_05_metrics"]["area_ratio"],
             "global_platt_f1": tr["global_platt_frozen_metrics"]["micro_f1"],
             "global_platt_ar": tr["global_platt_frozen_metrics"]["area_ratio"],
             "size_platt_f1": tr["size_stratified_platt_frozen_metrics"]["micro_f1"],
             "size_platt_ar": tr["size_stratified_platt_frozen_metrics"]["area_ratio"],
         }
+        # Always emit full fold receipt to stdout BEFORE remote backup so zero metrics can ever be lost.
+        print(f"[FOLD_RESULT_JSON] {json.dumps(fold_rec, separators=(',', ':'))}", flush=True)
+        summary["completed_folds"].append(fold_id)  # type: ignore[union-attr]
+        summary["folds"][f"fold_{fold_id:02d}"] = fold_rec  # type: ignore[index]
         summary["total_elapsed_sec"] = round(time.perf_counter() - t0, 2)
-        (OUT_ROOT / f"WORKER_{args.shard_name.upper()}_SUMMARY.json").write_text(
+        (OUT_ROOT / f"WORKER_{safe_shard.upper().replace('-', '_')}_SUMMARY.json").write_text(
             json.dumps(summary, indent=2) + "\n", encoding="utf-8"
         )
-        _sync_to_kaggle(tok, backup_ds, msg=f"fold_{fold_id:02d} ap={tr['tiled128_test_ap']:.4f}")
+        ok_bak = _sync_to_kaggle(tok, backup_ds, msg=f"fold_{fold_id:02d} ap={tr['tiled128_test_ap']:.4f}")
+        print(f"[KBACKUP_STATUS] fold={fold_id:02d} ok={ok_bak} ds={backup_ds}", flush=True)
     return 0
 
 
