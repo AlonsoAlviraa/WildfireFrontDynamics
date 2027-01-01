@@ -174,11 +174,14 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--folds", type=str, required=True, help="Comma-separated fold IDs, e.g. 0,1,2,3")
     ap.add_argument("--shard-name", type=str, default="w1")
+    ap.add_argument("--two-bb", action="store_true", help="Run only CAFormer-S18 + ConvNeXt-Tiny (fits comfortably inside 11h T4 cap)")
+    ap.add_argument("--backup-members", action="store_true", help="Sync per-member report JSONs to Kaggle immediately after each backbone")
     args = ap.parse_args(argv)
     target_folds = [int(x.strip()) for x in args.folds.split(",") if x.strip()]
+    active_members = MEMBERS[:2] if args.two_bb else MEMBERS
     safe_shard = re.sub(r"[^a-z0-9-]+", "-", args.shard_name.lower()).strip("-") or "w1"
     backup_ds = f"alonsoalvira/wfd-t2-e3-12fold-{safe_shard}"
-    print(f"[Config] folds={target_folds} shard={safe_shard} backup_ds={backup_ds}", flush=True)
+    print(f"[Config] folds={target_folds} members={[m[0] for m in active_members]} shard={safe_shard} backup_ds={backup_ds}", flush=True)
 
     t0 = time.perf_counter()
     tok = _read_token_once()
@@ -209,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         ens_out.mkdir(parents=True, exist_ok=True)
 
         member_dirs: list[Path] = []
-        for slug, bb, dp, bs, bs_fb in MEMBERS:
+        for slug, bb, dp, bs, bs_fb in active_members:
             m_dir = fold_tmp / slug
             m_dir.mkdir(parents=True, exist_ok=True)
             member_dirs.append(m_dir)
@@ -245,6 +248,18 @@ def main(argv: list[str] | None = None) -> int:
                 raise RuntimeError(f"Fold {fold_id} {slug} failed rc={rc}:\n{tail[-1500:]}")
             if not ok:
                 raise RuntimeError(f"Fold {fold_id} {slug} exhausted batch sizes")
+            # Persist member report JSON immediately so zero completed backbones are ever lost!
+            dst_m_now = fold_out / m_dir.name
+            dst_m_now.mkdir(parents=True, exist_ok=True)
+            for rep_f in m_dir.glob(f"REPORT_fold{fold_id}_*_none.json"):
+                shutil.copy2(rep_f, dst_m_now / rep_f.name)
+                try:
+                    rj = json.loads(rep_f.read_text(encoding="utf-8"))
+                    print(f"[MEMBER_DONE_JSON] {json.dumps({'fold': fold_id, 'slug': slug, 'val_ap': rj.get('final_val_micro_ap'), 'sha': rj.get('checkpoint_sha256', '')[:12]})}", flush=True)
+                except Exception:
+                    pass
+            if args.backup_members:
+                _sync_to_kaggle(tok, backup_ds, msg=f"fold_{fold_id:02d} member {slug} done")
 
         eval_cmd = [
             sys.executable, "-u", str(REPO_DIR / "scripts" / "eval_track2_e2_12fold.py"),
