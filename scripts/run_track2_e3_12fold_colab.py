@@ -175,10 +175,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--folds", type=str, required=True, help="Comma-separated fold IDs, e.g. 0,1,2,3")
     ap.add_argument("--shard-name", type=str, default="w1")
     ap.add_argument("--two-bb", action="store_true", help="Run only CAFormer-S18 + ConvNeXt-Tiny (fits comfortably inside 11h T4 cap)")
+    ap.add_argument("--only-member", type=str, default="", help="Train a single member slug only (e.g. m_convnext_tiny_verb) and skip eval-fold")
+    ap.add_argument("--save-weights", action="store_true", help="Copy member .pt checkpoint into Kaggle backup folder for separate eval-only merge")
     ap.add_argument("--backup-members", action="store_true", help="Sync per-member report JSONs to Kaggle immediately after each backbone")
     args = ap.parse_args(argv)
     target_folds = [int(x.strip()) for x in args.folds.split(",") if x.strip()]
-    active_members = MEMBERS[:2] if args.two_bb else MEMBERS
+    if args.only_member:
+        active_members = [m for m in MEMBERS if m[0] == args.only_member]
+        if not active_members:
+            raise ValueError(f"Unknown --only-member {args.only_member!r}; valid={[m[0] for m in MEMBERS]}")
+    else:
+        active_members = MEMBERS[:2] if args.two_bb else MEMBERS
     safe_shard = re.sub(r"[^a-z0-9-]+", "-", args.shard_name.lower()).strip("-") or "w1"
     backup_ds = f"alonsoalvira/wfd-t2-e3-12fold-{safe_shard}"
     print(f"[Config] folds={target_folds} members={[m[0] for m in active_members]} shard={safe_shard} backup_ds={backup_ds}", flush=True)
@@ -256,10 +263,20 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     rj = json.loads(rep_f.read_text(encoding="utf-8"))
                     print(f"[MEMBER_DONE_JSON] {json.dumps({'fold': fold_id, 'slug': slug, 'val_ap': rj.get('final_val_micro_ap'), 'sha': rj.get('checkpoint_sha256', '')[:12]})}", flush=True)
+                    if args.save_weights and rj.get("weights_path"):
+                        wp = m_dir / str(rj["weights_path"])
+                        if wp.is_file():
+                            shutil.copy2(wp, dst_m_now / wp.name)
+                            print(f"[WEIGHTS_STAGED] {wp.name} ({wp.stat().st_size / 1e6:.1f} MB)", flush=True)
                 except Exception:
                     pass
-            if args.backup_members:
+            if args.backup_members or args.save_weights:
                 _sync_to_kaggle(tok, backup_ds, msg=f"fold_{fold_id:02d} member {slug} done")
+
+        if args.only_member:
+            shutil.rmtree(fold_tmp, ignore_errors=True)
+            print(f"[SINGLE_MEMBER_COMPLETE] fold={fold_id:02d} member={args.only_member} backup_ds={backup_ds}", flush=True)
+            continue
 
         eval_cmd = [
             sys.executable, "-u", str(REPO_DIR / "scripts" / "eval_track2_e2_12fold.py"),
